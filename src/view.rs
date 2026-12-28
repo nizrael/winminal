@@ -474,12 +474,15 @@ fn mouse(ui: &egui::Ui, s: &Session, st: &mut ViewState, set: &Settings, resp: &
     if set.copy_on_select && (resp.drag_stopped_by(PointerButton::Primary) || resp.double_clicked() || resp.triple_clicked()) {
         copy_text(s);
     }
-    if resp.middle_clicked() || (resp.secondary_clicked() && !m.shift && set.right_click_paste) {
-        paste(s);
-    }
-    if resp.secondary_clicked() && (m.shift || !set.right_click_paste) {
+    let quick_paste = resp.middle_clicked() || (resp.secondary_clicked() && !m.shift && set.right_click_paste);
+    if quick_paste || resp.secondary_clicked() {
         st.menu_files = clip::files();
-        st.open_menu = true;
+        // A stray click must not upload files, so those go through the menu.
+        if !quick_paste || !st.menu_files.is_empty() {
+            st.open_menu = true;
+        } else if let Some(t) = clip::text() {
+            paste_text(s, &t);
+        }
     }
 }
 

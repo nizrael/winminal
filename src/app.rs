@@ -308,7 +308,7 @@ impl App {
             });
             ui.add_space(6.0);
             ui.checkbox(&mut s.copy_on_select, "Copy text as soon as it is selected");
-            ui.checkbox(&mut s.right_click_paste, "Right click pastes; Shift + right click opens the menu");
+            ui.checkbox(&mut s.right_click_paste, "Right click pastes text; Shift + right click opens the menu");
             ui.label(RichText::new("Scrollback changes apply to new connections.").color(MUTED).small());
             ui.add_space(12.0);
             ui.horizontal(|ui| done = ui.add(primary("Done")).clicked());
