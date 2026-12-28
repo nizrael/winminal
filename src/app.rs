@@ -157,12 +157,14 @@ impl App {
                 let hint = "Host or search";
                 let w = ui.available_width() - 120.0 - 90.0 - 70.0 - 3.0 * 8.0;
                 let edit = ui.add(egui::TextEdit::singleline(&mut self.quick).hint_text(hint).desired_width(w).margin(Margin::symmetric(12, 9)));
-                if self.editor.is_none() && ctx.memory(|m| m.focused().is_none()) && !self.settings && self.delete.is_none() {
+                // Has to be read before the focus is taken back below.
+                let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                if !enter && self.editor.is_none() && ctx.memory(|m| m.focused().is_none()) && !self.settings && self.delete.is_none() {
                     edit.request_focus();
                 }
                 let port_edit = ui.add(egui::TextEdit::singleline(&mut self.quick_port).hint_text("Port").desired_width(70.0).margin(Margin::symmetric(12, 9)));
                 let target = self.quick_port.trim().parse().ok().filter(|p| *p > 0).and_then(|p| Saved::parse(&self.quick, p));
-                let enter = (edit.lost_focus() || port_edit.lost_focus()) && ui.input(|i| i.key_pressed(Key::Enter));
+                let enter = enter || port_edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
                 let go = ui.add_enabled(target.is_some(), primary("Connect")).clicked() || enter;
                 if go && let Some(mut c) = target {
                     // A saved entry with the same address or name wins.
