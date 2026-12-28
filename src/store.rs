@@ -38,13 +38,13 @@ impl Saved {
         if self.name.is_empty() { &self.host } else { &self.name }
     }
 
-    /// Reads `user@host:port`, with user and port optional.
-    pub fn parse(s: &str) -> Option<Self> {
+    /// Reads `host`, also as `user@host:port`; `port` is used if none is given.
+    pub fn parse(s: &str, port: u16) -> Option<Self> {
         let (user, rest) = s.trim().rsplit_once('@').unwrap_or(("", s.trim()));
         let (host, port) = match rest.rsplit_once(':') {
             // More than one colon is a bare IPv6 address.
             Some((h, p)) if !h.contains(':') || h.ends_with(']') => (h, p.parse().ok()?),
-            _ => (rest, 22),
+            _ => (rest, port),
         };
         let host = host.trim_start_matches('[').trim_end_matches(']');
         (!host.is_empty() && !host.contains(char::is_whitespace))
@@ -146,12 +146,14 @@ mod tests {
 
     #[test]
     fn parses_quick_connect() {
-        let p = |s| Saved::parse(s).map(|c| (c.user, c.host, c.port));
+        let p = |s| Saved::parse(s, 22).map(|c| (c.user, c.host, c.port));
         assert_eq!(p("root@10.0.0.1:2222"), Some(("root".into(), "10.0.0.1".into(), 2222)));
         assert_eq!(p("host"), Some(("".into(), "host".into(), 22)));
         assert_eq!(p("u@fe80::1"), Some(("u".into(), "fe80::1".into(), 22)));
         assert_eq!(p("u@[fe80::1]:23"), Some(("u".into(), "fe80::1".into(), 23)));
         assert_eq!(p("host:abc"), None);
         assert_eq!(p(" "), None);
+        assert_eq!(Saved::parse("host", 2222).unwrap().port, 2222);
+        assert_eq!(Saved::parse("host:23", 2222).unwrap().port, 23);
     }
 }

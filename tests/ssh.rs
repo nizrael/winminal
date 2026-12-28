@@ -169,3 +169,17 @@ async fn logs_in_with_keys_and_certificate() {
         key_login("signed", None),
     );
 }
+
+#[tokio::test]
+async fn asks_for_user_and_password_after_connecting() {
+    let p = Profile { user: "".into(), password: None, ..profile("login") };
+    let ask: Asker = Arc::new(|a| match a {
+        Ask::HostKey { reply, .. } => drop(reply.send(true)),
+        Ask::Secret { prompts, reply, .. } => {
+            assert_eq!(prompts.len(), 2);
+            let _ = reply.send(vec!["test".into(), "test".into()]);
+        }
+    });
+    let c = Connection::open(&p, ask).await.unwrap();
+    assert_eq!(c.exec("whoami").await.unwrap(), "test\n");
+}

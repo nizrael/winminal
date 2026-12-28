@@ -15,6 +15,7 @@ pub type Result<T> = std::result::Result<T, Error>;
 pub struct Profile {
     pub host: String,
     pub port: u16,
+    /// Asked for, together with the password, when empty.
     pub user: String,
     pub password: Option<String>,
     pub key_file: Option<PathBuf>,
@@ -203,6 +204,16 @@ async fn ask_secret(ask: &Asker, title: String, prompts: Vec<(String, bool)>) ->
 
 async fn authenticate(h: &mut client::Handle<Handler>, p: &Profile, ask: &Asker) -> Result<bool> {
     let ok = |r: AuthResult| matches!(r, AuthResult::Success);
+    let mut p = p.clone();
+    while p.user.trim().is_empty() {
+        let prompts = vec![("User".into(), true), ("Password".into(), false)];
+        let a = ask_secret(ask, format!("Log in to {}", p.host), prompts).await.ok_or("cancelled")?;
+        let [user, password] = <[String; 2]>::try_from(a).map_err(|_| "cancelled")?;
+        p.user = user.trim().to_owned();
+        // Left empty by those who log in with a key or an agent.
+        p.password = Some(password).filter(|s| !s.is_empty()).or(p.password);
+    }
+    let p = &p;
     if ok(h.authenticate_none(&p.user).await?) {
         return Ok(true);
     }

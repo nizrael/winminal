@@ -40,6 +40,7 @@ pub struct App {
     active: Option<u64>,
     next_id: u64,
     quick: String,
+    quick_port: String,
     editor: Option<Editor>,
     delete: Option<usize>,
     settings: bool,
@@ -57,7 +58,7 @@ impl App {
         };
         store.settings.theme = store.settings.theme.min(view::THEMES.len() - 1);
         Self {
-            rt, store, broken: error.is_some(), tabs: vec![], active: None, next_id: 0, quick: String::new(),
+            rt, store, broken: error.is_some(), tabs: vec![], active: None, next_id: 0, quick: String::new(), quick_port: "22".into(),
             editor: None, delete: None, settings: false, answers: vec![], error,
         }
     }
@@ -74,7 +75,7 @@ impl App {
         let profile = Profile {
             host: c.host.clone(),
             port: c.port,
-            user: if c.user.is_empty() { "root".into() } else { c.user.clone() },
+            user: c.user.clone(),
             password: c.secret.as_deref().and_then(store::decrypt),
             key_file: path(&c.key_file),
             cert_file: path(&c.cert_file),
@@ -153,14 +154,15 @@ impl App {
         ui.add_space(28.0);
         ui.vertical_centered(|ui| ui.allocate_ui(vec2(width, ui.available_height()), |ui| ui.vertical(|ui| {
             ui.horizontal(|ui| {
-                let hint = "Search or user@host:port";
-                let w = ui.available_width() - 120.0 - 90.0 - 2.0 * 8.0;
+                let hint = "Host or search";
+                let w = ui.available_width() - 120.0 - 90.0 - 70.0 - 3.0 * 8.0;
                 let edit = ui.add(egui::TextEdit::singleline(&mut self.quick).hint_text(hint).desired_width(w).margin(Margin::symmetric(12, 9)));
                 if self.editor.is_none() && ctx.memory(|m| m.focused().is_none()) && !self.settings && self.delete.is_none() {
                     edit.request_focus();
                 }
-                let target = Saved::parse(&self.quick);
-                let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                let port_edit = ui.add(egui::TextEdit::singleline(&mut self.quick_port).hint_text("Port").desired_width(70.0).margin(Margin::symmetric(12, 9)));
+                let target = self.quick_port.trim().parse().ok().filter(|p| *p > 0).and_then(|p| Saved::parse(&self.quick, p));
+                let enter = (edit.lost_focus() || port_edit.lost_focus()) && ui.input(|i| i.key_pressed(Key::Enter));
                 let go = ui.add_enabled(target.is_some(), primary("Connect")).clicked() || enter;
                 if go && let Some(mut c) = target {
                     // A saved entry with the same address or name wins.
@@ -169,10 +171,11 @@ impl App {
                         c = s.clone();
                     }
                     self.quick.clear();
+                    self.quick_port = "22".into();
                     self.connect(&ctx, c);
                 }
                 if ui.add(egui::Button::new("New…").min_size(vec2(90.0, 36.0))).clicked() {
-                    let value = Saved::parse(&self.quick).unwrap_or_default();
+                    let value = target_for_new(&self.quick, &self.quick_port);
                     self.edit(None, value);
                 }
             });
@@ -181,7 +184,8 @@ impl App {
             let mut action = None;
             egui::ScrollArea::vertical().show(ui, |ui| {
                 for (i, c) in self.store.connections.iter().enumerate() {
-                    let address = format!("{}@{}:{}", if c.user.is_empty() { "root" } else { &c.user }, c.host, c.port);
+                    let at = if c.user.is_empty() { "" } else { "@" };
+                    let address = format!("{}{at}{}:{}", c.user, c.host, c.port);
                     if !c.title().to_lowercase().contains(&q) && !address.to_lowercase().contains(&q) {
                         continue;
                     }
@@ -220,7 +224,7 @@ impl App {
                 field(ui, "Name", &mut e.value.name, "optional", false);
                 field(ui, "Host", &mut e.value.host, "example.com or 192.168.0.10", false);
                 field(ui, "Port", &mut e.port, "22", false);
-                field(ui, "User", &mut e.value.user, "root", false);
+                field(ui, "User", &mut e.value.user, "ask when connecting", false);
                 let hint = if e.value.secret.is_some() { "saved; type a new one to replace it" } else { "ask when connecting" };
                 field(ui, "Password", &mut e.password, hint, true);
                 field(ui, "Key file", &mut e.value.key_file, "OpenSSH or .ppk", false);
@@ -350,15 +354,20 @@ impl App {
                     answers.resize(prompts.len(), String::new());
                     let title = match title.as_str() { "" => "Log in", t => t };
                     no |= modal(ctx, "secret", title, |ui| {
-                        for ((prompt, echo), a) in prompts.iter().zip(answers.iter_mut()) {
+                        let enter = ui.input(|i| i.key_pressed(Key::Enter));
+                        let last = prompts.len() - 1;
+                        let mut next = false;
+                        for (i, ((prompt, echo), a)) in prompts.iter().zip(answers.iter_mut()).enumerate() {
                             let label = match prompt.as_str() { "Passphrase" => "Key passphrase", p => p };
                             ui.label(RichText::new(label).color(MUTED));
                             let e = ui.add(egui::TextEdit::singleline(a).password(!echo).desired_width(320.0).margin(Margin::symmetric(8, 7)));
-                            if ctx.memory(|m| m.focused().is_none()) && !e.lost_focus() {
+                            if next || (ctx.memory(|m| m.focused().is_none()) && !e.lost_focus()) {
                                 e.request_focus();
                             }
+                            // Enter goes to the next field and submits from the last one.
+                            next = enter && e.lost_focus() && i < last;
+                            yes |= enter && e.lost_focus() && i == last;
                         }
-                        yes = ui.input(|i| i.key_pressed(Key::Enter));
                         ui.add_space(12.0);
                         ui.horizontal(|ui| {
                             yes |= ui.add(primary("Log in")).clicked();
@@ -507,6 +516,11 @@ impl eframe::App for App {
             ctx.request_repaint();
         }
     }
+}
+
+/// What is typed on the start page, as a base for a new saved connection.
+fn target_for_new(host: &str, port: &str) -> Saved {
+    Saved::parse(host, port.trim().parse().unwrap_or(22)).unwrap_or_default()
 }
 
 fn size(b: u64) -> String {
