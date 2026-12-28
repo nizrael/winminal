@@ -1,0 +1,224 @@
+//! One tab: the terminal state and the background task that feeds it.
+use crate::files::{self, Progress};
+use crate::ssh::{Ask, Connection, Profile, Result};
+use crate::{clip, view};
+use alacritty_terminal::event::{Event, EventListener, WindowSize};
+use alacritty_terminal::sync::FairMutex;
+use alacritty_terminal::term::{Config, Osc52, Term, test::TermSize};
+use alacritty_terminal::vte::ansi::{Processor, StdSyncHandler};
+use russh::ChannelMsg;
+use std::collections::VecDeque;
+use std::path::PathBuf;
+use std::sync::atomic::Ordering::Relaxed;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::sync::{mpsc, oneshot};
+
+pub enum Cmd {
+    Input(Vec<u8>),
+    Resize(u16, u16),
+    /// Text selected in the terminal that names a remote file or folder.
+    CopyRemote(String),
+    Upload(Vec<PathBuf>),
+}
+
+#[derive(Clone, PartialEq)]
+pub enum Status {
+    Connecting,
+    Open,
+    Closed(String),
+}
+
+pub struct Replace {
+    pub names: Vec<String>,
+    pub dir: String,
+    pub reply: oneshot::Sender<bool>,
+}
+
+pub struct Shared {
+    pub status: Status,
+    pub title: String,
+    pub asks: VecDeque<Ask>,
+    pub replace: VecDeque<Replace>,
+    pub transfers: Vec<(String, Arc<Progress>)>,
+    /// Last message and whether it is an error.
+    pub notice: Option<(String, bool)>,
+}
+
+type Wake = Arc<dyn Fn() + Send + Sync>;
+
+#[derive(Clone)]
+pub struct Proxy {
+    tx: mpsc::UnboundedSender<Cmd>,
+    shared: Arc<Mutex<Shared>>,
+    size: Arc<Mutex<WindowSize>>,
+    theme: usize,
+}
+
+impl EventListener for Proxy {
+    fn send_event(&self, event: Event) {
+        let answer = match event {
+            Event::PtyWrite(s) => s,
+            Event::Title(t) => return self.shared.lock().unwrap().title = t,
+            Event::ResetTitle => return self.shared.lock().unwrap().title.clear(),
+            Event::ColorRequest(i, f) => f(view::palette_rgb(self.theme, i)),
+            Event::TextAreaSizeRequest(f) => f(*self.size.lock().unwrap()),
+            _ => return,
+        };
+        let _ = self.tx.send(Cmd::Input(answer.into_bytes()));
+    }
+}
+
+pub struct Session {
+    pub term: Arc<FairMutex<Term<Proxy>>>,
+    pub shared: Arc<Mutex<Shared>>,
+    pub size: Arc<Mutex<WindowSize>>,
+    tx: mpsc::UnboundedSender<Cmd>,
+}
+
+impl Session {
+    pub fn start(rt: &tokio::runtime::Handle, profile: Profile, scrollback: usize, theme: usize, wake: Wake) -> Self {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let shared = Arc::new(Mutex::new(Shared {
+            status: Status::Connecting,
+            title: String::new(),
+            asks: VecDeque::new(),
+            replace: VecDeque::new(),
+            transfers: vec![],
+            notice: None,
+        }));
+        let size = Arc::new(Mutex::new(WindowSize { num_lines: 24, num_cols: 80, cell_width: 8, cell_height: 16 }));
+        let proxy = Proxy { tx: tx.clone(), shared: shared.clone(), size: size.clone(), theme };
+        // A server must not be able to change the clipboard on its own.
+        let config = Config { scrolling_history: scrollback, osc52: Osc52::Disabled, ..Default::default() };
+        let term = Arc::new(FairMutex::new(Term::new(config, &TermSize::new(80, 24), proxy)));
+        let task = Task { profile, term: term.clone(), shared: shared.clone(), size: size.clone(), wake: wake.clone() };
+        rt.spawn(async move {
+            let shared = task.shared.clone();
+            let why = match task.run(rx).await {
+                Ok(()) => "Connection closed".to_owned(),
+                Err(e) => e.to_string(),
+            };
+            shared.lock().unwrap().status = Status::Closed(why);
+            wake();
+        });
+        Self { term, shared, size, tx }
+    }
+
+    pub fn send(&self, cmd: Cmd) {
+        let _ = self.tx.send(cmd);
+    }
+}
+
+struct Task {
+    profile: Profile,
+    term: Arc<FairMutex<Term<Proxy>>>,
+    shared: Arc<Mutex<Shared>>,
+    size: Arc<Mutex<WindowSize>>,
+    wake: Wake,
+}
+
+impl Task {
+    async fn run(self, mut rx: mpsc::UnboundedReceiver<Cmd>) -> Result<()> {
+        let (shared, wake) = (self.shared.clone(), self.wake.clone());
+        let ask = Arc::new(move |a| {
+            shared.lock().unwrap().asks.push_back(a);
+            wake();
+        });
+        let conn = tokio::select! {
+            c = Connection::open(&self.profile, ask) => Arc::new(c?),
+            // The tab was closed while connecting.
+            _ = async { while !rx.is_closed() || !rx.is_empty() { tokio::time::sleep(Duration::from_millis(200)).await } } => return Ok(()),
+        };
+        let WindowSize { num_cols, num_lines, .. } = *self.size.lock().unwrap();
+        let (mut out, input) = conn.shell(num_cols.into(), num_lines.into()).await?;
+        self.shared.lock().unwrap().status = Status::Open;
+        (self.wake)();
+        let mut parser = Processor::<StdSyncHandler>::new();
+        loop {
+            tokio::select! {
+                msg = out.wait() => match msg {
+                    Some(ChannelMsg::Data { data } | ChannelMsg::ExtendedData { data, .. }) => {
+                        parser.advance(&mut *self.term.lock(), &data);
+                        (self.wake)();
+                    }
+                    Some(ChannelMsg::Close) | None => return Ok(()),
+                    _ => {}
+                },
+                // A program that began a synchronized update and never ended it.
+                _ = tokio::time::sleep(Duration::from_millis(150)), if parser.sync_bytes_count() > 0 => {
+                    parser.stop_sync(&mut *self.term.lock());
+                    (self.wake)();
+                }
+                cmd = rx.recv() => match cmd {
+                    None => return Ok(()),
+                    Some(Cmd::Input(b)) => input.data_bytes(b).await?,
+                    Some(Cmd::Resize(c, r)) => input.window_change(c.into(), r.into(), 0, 0).await?,
+                    Some(Cmd::CopyRemote(s)) => self.background(copy_remote(conn.clone(), s, self.shared.clone(), self.wake.clone())),
+                    Some(Cmd::Upload(f)) => self.background(upload(conn.clone(), f, self.shared.clone(), self.wake.clone())),
+                },
+            }
+        }
+    }
+
+    fn background(&self, job: impl Future<Output = Result<String>> + Send + 'static) {
+        let (shared, wake) = (self.shared.clone(), self.wake.clone());
+        tokio::spawn(async move {
+            let notice = match job.await {
+                Ok(s) => (s, false),
+                Err(e) if e.to_string() == "cancelled" => ("Cancelled".into(), false),
+                Err(e) => (e.to_string(), true),
+            };
+            shared.lock().unwrap().notice = Some(notice);
+            wake();
+        });
+    }
+}
+
+const NO_DIR: &str = "Can't tell the current folder on the server (this happens inside sudo, for example)";
+
+async fn copy_remote(c: Arc<Connection>, selected: String, shared: Arc<Mutex<Shared>>, wake: Wake) -> Result<String> {
+    let sftp = Arc::new(files::sftp(&c).await?);
+    let home = sftp.canonicalize(".").await?;
+    let cwd = c.current_dir().await.unwrap_or(None);
+    let path = files::resolve(cwd.as_deref(), &home, &selected)
+        .ok_or_else(|| if cwd.is_none() { format!("{NO_DIR}. Select a full path instead.") } else { "Select a single file name or path".into() })?;
+    let entries = files::walk(&sftp, &path).await.map_err(|e| format!("{path}: {e}"))?;
+    let count = entries.iter().filter(|e| !e.is_dir).count();
+    if count == 0 {
+        return Err(format!("{path}: this folder has no files").into());
+    }
+    let progress = Arc::new(Progress::default());
+    progress.total.store(entries.iter().map(|e| e.size).sum(), Relaxed);
+    let name = entries[0].rel.clone();
+    {
+        let mut s = shared.lock().unwrap();
+        // Offers nobody is downloading are replaced by the new one.
+        s.transfers.retain(|t| t.1.active());
+        s.transfers.push((format!("Downloading {name}"), progress.clone()));
+    }
+    clip::offer(clip::Offer { entries, sftp, progress, wake }).await?;
+    Ok(if count == 1 { format!("Copied {path}") } else { format!("Copied {path} ({count} files)") })
+}
+
+async fn upload(c: Arc<Connection>, list: Vec<PathBuf>, shared: Arc<Mutex<Shared>>, wake: Wake) -> Result<String> {
+    let dir = c.current_dir().await?.ok_or(NO_DIR)?;
+    let sftp = files::sftp(&c).await?;
+    let names = files::conflicts(&sftp, &list, &dir).await?;
+    if !names.is_empty() {
+        let (reply, answer) = oneshot::channel();
+        shared.lock().unwrap().replace.push_back(Replace { names, dir: dir.clone(), reply });
+        wake();
+        if !answer.await.unwrap_or(false) {
+            return Err("cancelled".into());
+        }
+    }
+    let progress = Arc::new(Progress::default());
+    shared.lock().unwrap().transfers.push((format!("Uploading to {dir}"), progress.clone()));
+    wake();
+    let result = files::upload(&sftp, &list, &dir, &progress).await;
+    shared.lock().unwrap().transfers.retain(|t| !Arc::ptr_eq(&t.1, &progress));
+    let _ = sftp.close().await;
+    result.map_err(|e| if e.to_string() == "cancelled" { e } else { format!("{dir}: {e}").into() })?;
+    Ok(if list.len() == 1 { format!("Uploaded 1 item to {dir}") } else { format!("Uploaded {} items to {dir}", list.len()) })
+}

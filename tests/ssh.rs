@@ -1,0 +1,139 @@
+//! Needs the server from tests/server on 127.0.0.1:2222.
+use russh::ChannelMsg;
+use std::sync::{Arc, atomic::Ordering::Relaxed};
+use std::time::Duration;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use winminal::files::*;
+use winminal::ssh::*;
+
+fn temp(name: &str) -> std::path::PathBuf {
+    let d = std::env::temp_dir().join(format!("winminal-{}-{name}", std::process::id()));
+    std::fs::create_dir_all(&d).unwrap();
+    d
+}
+
+fn profile(name: &str) -> Profile {
+    Profile {
+        host: "127.0.0.1".into(),
+        port: 2222,
+        user: "test".into(),
+        password: Some("test".into()),
+        key_file: None,
+        cert_file: None,
+        use_agent: false,
+        x11_display: None,
+        known_hosts: temp(name).join("known_hosts"),
+    }
+}
+
+fn accept() -> Asker {
+    Arc::new(|a| match a {
+        Ask::HostKey { reply, changed, .. } => drop(reply.send(!changed)),
+        Ask::Secret { .. } => {}
+    })
+}
+
+#[tokio::test]
+async fn host_key_is_asked_once_and_refusal_stops() {
+    let p = profile("hostkey");
+    assert!(Connection::open(&p, Arc::new(drop)).await.is_err());
+    Connection::open(&p, accept()).await.unwrap();
+    // Saved now, so nobody is asked (a dropped question would refuse).
+    Connection::open(&p, Arc::new(drop)).await.unwrap();
+}
+
+#[tokio::test]
+async fn wrong_password_is_refused() {
+    let p = Profile { password: Some("no".into()), ..profile("badpw") };
+    assert!(Connection::open(&p, accept()).await.is_err());
+}
+
+#[tokio::test]
+async fn finds_current_dir_of_nested_shell() {
+    let c = Connection::open(&profile("cwd"), accept()).await.unwrap();
+    let (mut rx, tx) = c.shell(80, 24).await.unwrap();
+    tokio::spawn(async move { while rx.wait().await.is_some() {} });
+    tx.data_bytes(&b"mkdir -p '/tmp/a b' && cd '/tmp/a b' && bash\n"[..]).await.unwrap();
+    for _ in 0..50 {
+        if c.current_dir().await.unwrap().as_deref() == Some("/tmp/a b") {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("got {:?}", c.current_dir().await);
+}
+
+#[tokio::test]
+async fn folder_round_trip() {
+    let c = Connection::open(&profile("files"), accept()).await.unwrap();
+    let s = sftp(&c).await.unwrap();
+    let remote = format!("/tmp/rt-{}", std::process::id());
+    s.create_dir(remote.as_str()).await.unwrap();
+    let local = temp("tree").join("папка");
+    std::fs::create_dir_all(local.join("sub/empty")).unwrap();
+    let big: Vec<u8> = (0..20_000_000u32).map(|i| (i.wrapping_mul(2654435761) >> 24) as u8).collect();
+    std::fs::write(local.join("sub/big.bin"), &big).unwrap();
+    std::fs::write(local.join("zero"), b"").unwrap();
+
+    let p = Progress::default();
+    let src = [local.clone()];
+    assert!(conflicts(&s, &src, &remote).await.unwrap().is_empty());
+    let t = std::time::Instant::now();
+    upload(&s, &src, &remote, &p).await.unwrap();
+    println!("upload {:.0} MB/s", 20.0 / t.elapsed().as_secs_f64());
+    assert_eq!(p.done.load(Relaxed), p.total.load(Relaxed));
+    assert_eq!(conflicts(&s, &src, &remote).await.unwrap(), ["папка"]);
+
+    let list = walk(&s, &format!("{remote}/папка")).await.unwrap();
+    let mut rels: Vec<_> = list.iter().map(|e| (e.rel.as_str(), e.is_dir)).collect();
+    rels.sort();
+    assert_eq!(
+        rels,
+        [("папка", true), ("папка/sub", true), ("папка/sub/big.bin", false), ("папка/sub/empty", true), ("папка/zero", false)]
+    );
+    let mut got = vec![];
+    let t = std::time::Instant::now();
+    let sink = |b: &[u8]| { got.extend_from_slice(b); Ok(()) };
+    download(&s, &format!("{remote}/папка/sub/big.bin"), &Progress::default(), sink).await.unwrap();
+    println!("download {:.0} MB/s", 20.0 / t.elapsed().as_secs_f64());
+    assert!(got == big);
+
+    // Replacing keeps the mode; cancelling leaves neither damage nor leftovers.
+    let file = [local.join("sub/big.bin")];
+    c.exec(&format!("echo old > {remote}/big.bin; chmod 750 {remote}/big.bin")).await.unwrap();
+    let stop = Progress::default();
+    stop.cancel.store(true, Relaxed);
+    assert!(upload(&s, &file, &remote, &stop).await.is_err());
+    let ls = c.exec(&format!("cat {remote}/big.bin; ls {remote} | grep -c part")).await.unwrap();
+    assert_eq!(ls, "old\n0\n");
+    upload(&s, &file, &remote, &p).await.unwrap();
+    assert_eq!(c.exec(&format!("stat -c '%a %s' {remote}/big.bin")).await.unwrap(), "750 20000000\n");
+}
+
+#[tokio::test]
+async fn x11_reaches_local_display_without_cookie() {
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let display = l.local_addr().unwrap().port() - 6000;
+    let c = Connection::open(&Profile { x11_display: Some(display), ..profile("x11") }, accept()).await.unwrap();
+    let (mut rx, tx) = c.shell(80, 24).await.unwrap();
+    tx.data_bytes(&b"xdpyinfo; echo code=$?\n"[..]).await.unwrap();
+    let mut out = String::new();
+    let (mut x, _) = loop {
+        tokio::select! {
+            r = l.accept() => break r.unwrap(),
+            m = rx.wait() => if let Some(ChannelMsg::Data { data }) = m { out.push_str(&String::from_utf8_lossy(&data)) },
+            _ = tokio::time::sleep(Duration::from_secs(5)) => panic!("no X11 client: {out}"),
+        }
+    };
+    let mut head = [0u8; 12];
+    x.read_exact(&mut head).await.unwrap();
+    assert_eq!((head[0], &head[6..10]), (b'l', &[0u8; 4][..]));
+    // Answer "refused" with a reason, and expect the remote client to show it.
+    x.write_all(&[0, 4, 11, 0, 0, 0, 1, 0]).await.unwrap();
+    x.write_all(b"nope").await.unwrap();
+    while let Ok(Some(m)) = tokio::time::timeout(Duration::from_secs(10), rx.wait()).await {
+        if let ChannelMsg::Data { data } = m { out.push_str(&String::from_utf8_lossy(&data)); }
+        if out.contains("nope") { return; }
+    }
+    panic!("{out}");
+}

@@ -1,0 +1,296 @@
+//! SSH connection: host key check, authentication, the shell channel and X11.
+use russh::client::{self, AuthResult, KeyboardInteractiveAuthResponse as Kbd, Msg};
+use russh::keys::{self, HashAlg, PrivateKeyWithHashAlg, PublicKeyOrCertificate};
+use russh::{Channel, ChannelMsg, ChannelReadHalf, ChannelWriteHalf};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::sync::oneshot;
+
+pub type Error = Box<dyn std::error::Error + Send + Sync>;
+pub type Result<T> = std::result::Result<T, Error>;
+
+#[derive(Clone, Debug)]
+pub struct Profile {
+    pub host: String,
+    pub port: u16,
+    pub user: String,
+    pub password: Option<String>,
+    pub key_file: Option<PathBuf>,
+    /// OpenSSH certificate for `key_file`; `<key>-cert.pub` is used if present.
+    pub cert_file: Option<PathBuf>,
+    pub use_agent: bool,
+    /// Local X server display number, when X11 forwarding is on.
+    pub x11_display: Option<u16>,
+    pub known_hosts: PathBuf,
+}
+
+/// Questions for the person. Dropping the sender counts as "no".
+pub enum Ask {
+    /// `changed` means a different key was saved for this host before.
+    HostKey { algorithm: String, fingerprint: String, changed: bool, reply: oneshot::Sender<bool> },
+    /// One answer per prompt; the flag tells whether typing may be visible.
+    Secret { title: String, prompts: Vec<(String, bool)>, reply: oneshot::Sender<Vec<String>> },
+}
+pub type Asker = Arc<dyn Fn(Ask) + Send + Sync>;
+
+pub struct Handler {
+    host: String,
+    port: u16,
+    known_hosts: PathBuf,
+    ask: Asker,
+    x11: Option<(u16, [u8; 16])>,
+}
+
+impl client::Handler for Handler {
+    type Error = Error;
+
+    async fn check_server_key(&mut self, key: &PublicKeyOrCertificate) -> Result<bool> {
+        let key = match key {
+            PublicKeyOrCertificate::PublicKey { key, .. } => key.clone(),
+            PublicKeyOrCertificate::Certificate(c) => keys::PublicKey::from(c.public_key().clone()),
+        };
+        let changed = match keys::check_known_hosts_path(&self.host, self.port, &key, &self.known_hosts) {
+            Ok(true) => return Ok(true),
+            Ok(false) => false,
+            Err(keys::Error::KeyChanged { .. }) => true,
+            // The file does not exist yet.
+            Err(_) if !self.known_hosts.exists() => false,
+            Err(e) => return Err(e.into()),
+        };
+        let (reply, answer) = oneshot::channel();
+        (self.ask)(Ask::HostKey {
+            algorithm: key.algorithm().to_string(),
+            fingerprint: key.fingerprint(HashAlg::Sha256).to_string(),
+            changed,
+            reply,
+        });
+        let ok = answer.await.unwrap_or(false);
+        // A changed key is accepted for this connection only, never saved silently.
+        if ok && !changed {
+            keys::known_hosts::learn_known_hosts_path(&self.host, self.port, &key, &self.known_hosts)?;
+        }
+        Ok(ok)
+    }
+
+    async fn server_channel_open_x11(
+        &mut self,
+        channel: Channel<Msg>,
+        _addr: &str,
+        _port: u32,
+        reply: client::ChannelOpenHandle,
+        _session: &mut client::Session,
+    ) -> Result<()> {
+        // Without forwarding requested, dropping `reply` rejects the channel.
+        if let Some((display, cookie)) = self.x11 {
+            reply.accept().await;
+            tokio::spawn(async move {
+                let _ = relay_x11(channel, display, cookie).await;
+            });
+        }
+        Ok(())
+    }
+}
+
+/// Checks the one-time cookie we gave the server, removes it, then relays.
+async fn relay_x11(channel: Channel<Msg>, display: u16, cookie: [u8; 16]) -> Result<()> {
+    let mut remote = channel.into_stream();
+    let mut head = [0u8; 12];
+    remote.read_exact(&mut head).await?;
+    let little = match head[0] {
+        b'l' => true,
+        b'B' => false,
+        _ => return Err("bad X11 byte order".into()),
+    };
+    let len = |a: u8, b: u8| if little { u16::from_le_bytes([a, b]) } else { u16::from_be_bytes([a, b]) } as usize;
+    let pad = |n: usize| n.div_ceil(4) * 4;
+    let (name_len, data_len) = (len(head[6], head[7]), len(head[8], head[9]));
+    let mut auth = vec![0u8; pad(name_len) + pad(data_len)];
+    remote.read_exact(&mut auth).await?;
+    let data = &auth[pad(name_len)..][..data_len];
+    if data != cookie {
+        return Err("X11 cookie mismatch".into());
+    }
+    head[6..10].fill(0);
+    let mut local = tokio::net::TcpStream::connect(("127.0.0.1", 6000 + display)).await?;
+    local.set_nodelay(true)?;
+    local.write_all(&head).await?;
+    tokio::io::copy_bidirectional(&mut remote, &mut local).await?;
+    Ok(())
+}
+
+pub struct Connection {
+    pub handle: client::Handle<Handler>,
+    x11: Option<[u8; 16]>,
+}
+
+impl Connection {
+    pub async fn open(p: &Profile, ask: Asker) -> Result<Self> {
+        let mut config = client::Config::default();
+        config.keepalive_interval = Some(Duration::from_secs(30));
+        let x11 = p.x11_display.map(|d| {
+            let mut cookie = [0u8; 16];
+            use keys::ssh_key::rand_core::Rng;
+            keys::key::safe_rng().fill_bytes(&mut cookie);
+            (d, cookie)
+        });
+        let handler = Handler {
+            host: p.host.clone(),
+            port: p.port,
+            known_hosts: p.known_hosts.clone(),
+            ask: ask.clone(),
+            x11,
+        };
+        let tcp = tokio::time::timeout(
+            Duration::from_secs(15),
+            tokio::net::TcpStream::connect((p.host.as_str(), p.port)),
+        )
+        .await
+        .map_err(|_| "connection timed out")??;
+        tcp.set_nodelay(true)?;
+        let mut handle = client::connect_stream(Arc::new(config), tcp, handler).await?;
+        if !authenticate(&mut handle, p, &ask).await? {
+            return Err("access denied: no authentication method was accepted".into());
+        }
+        Ok(Self { handle, x11: x11.map(|x| x.1) })
+    }
+
+    pub async fn shell(&self, cols: u32, rows: u32) -> Result<(ChannelReadHalf, ChannelWriteHalf<Msg>)> {
+        let ch = self.handle.channel_open_session().await?;
+        if let Some(cookie) = self.x11 {
+            let hex: String = cookie.iter().map(|b| format!("{b:02x}")).collect();
+            ch.request_x11(false, false, "MIT-MAGIC-COOKIE-1", hex, 0).await?;
+        }
+        ch.request_pty(false, "xterm-256color", cols, rows, 0, 0, &[]).await?;
+        ch.request_shell(false).await?;
+        Ok(ch.split())
+    }
+
+    pub async fn exec(&self, command: &str) -> Result<String> {
+        let mut ch = self.handle.channel_open_session().await?;
+        ch.exec(true, command).await?;
+        let mut out = Vec::new();
+        while let Some(msg) = ch.wait().await {
+            if let ChannelMsg::Data { data } = msg {
+                out.extend_from_slice(&data);
+            }
+        }
+        Ok(String::from_utf8(out)?)
+    }
+
+    /// Folder the person is in right now, read from /proc without touching the
+    /// shell. None when it can't be known (not Linux, or a root shell in sudo).
+    pub async fn current_dir(&self) -> Result<Option<String>> {
+        // $PPID is the sshd process of this connection; our shell is its child
+        // with a terminal. tpgid is what is in the foreground there.
+        const SCRIPT: &str = r#"exec sh -c 'for d in /proc/[0-9]*; do
+read -r s 2>/dev/null <$d/stat || continue
+set -- ${s##*) }
+if [ "$2" = "$PPID" ] && [ "$5" != 0 ]; then readlink /proc/$6/cwd; exit; fi
+done' 2>/dev/null"#;
+        let out = self.exec(SCRIPT).await?;
+        let dir = out.strip_suffix('\n').unwrap_or(&out);
+        Ok(dir.starts_with('/').then(|| dir.to_owned()))
+    }
+}
+
+async fn ask_secret(ask: &Asker, title: String, prompts: Vec<(String, bool)>) -> Option<Vec<String>> {
+    let (reply, answer) = oneshot::channel();
+    ask(Ask::Secret { title, prompts, reply });
+    answer.await.ok()
+}
+
+async fn authenticate(h: &mut client::Handle<Handler>, p: &Profile, ask: &Asker) -> Result<bool> {
+    let ok = |r: AuthResult| matches!(r, AuthResult::Success);
+    if ok(h.authenticate_none(&p.user).await?) {
+        return Ok(true);
+    }
+    if let Some(path) = &p.key_file {
+        let mut key = keys::load_secret_key(path, None);
+        while matches!(key, Err(keys::Error::KeyIsEncrypted)) {
+            let title = format!("Passphrase for {}", path.display());
+            let Some(a) = ask_secret(ask, title, vec![("Passphrase".into(), false)]).await else {
+                return Err("cancelled".into());
+            };
+            key = keys::load_secret_key(path, a.first().map(String::as_str));
+            if key.is_err() {
+                // Wrong passphrase: ask again until it opens or is cancelled.
+                key = Err(keys::Error::KeyIsEncrypted);
+            }
+        }
+        let key = Arc::new(key?);
+        let hash = h.best_supported_rsa_hash().await?.flatten();
+        let cert = p.cert_file.clone().or_else(|| {
+            let mut s = path.clone().into_os_string();
+            s.push("-cert.pub");
+            Some(PathBuf::from(s)).filter(|c| c.exists())
+        });
+        if let Some(cert) = cert {
+            let cert = keys::load_openssh_certificate(cert)?;
+            let key = PrivateKeyWithHashAlg::new(key.clone(), hash);
+            if ok(h.authenticate_openssh_cert(&p.user, key, cert).await?) {
+                return Ok(true);
+            }
+        }
+        if ok(h.authenticate_publickey(&p.user, PrivateKeyWithHashAlg::new(key, hash)).await?) {
+            return Ok(true);
+        }
+    }
+    if p.use_agent && agent_auth(h, &p.user).await.unwrap_or(false) {
+        return Ok(true);
+    }
+    if let Some(pw) = &p.password
+        && ok(h.authenticate_password(&p.user, pw).await?)
+    {
+        return Ok(true);
+    }
+    // Keyboard-interactive covers one-time codes and servers without "password".
+    let mut saved = p.password.clone();
+    let mut step = h.authenticate_keyboard_interactive_start(&p.user, None).await?;
+    loop {
+        match step {
+            Kbd::Success => return Ok(true),
+            Kbd::Failure { .. } => break,
+            Kbd::InfoRequest { name, instructions, prompts } => {
+                let answers = if prompts.is_empty() {
+                    vec![]
+                } else if let (1, false, Some(pw)) = (prompts.len(), prompts[0].echo, saved.take()) {
+                    vec![pw]
+                } else {
+                    let title = [name, instructions].join(" ").trim().to_owned();
+                    let list = prompts.into_iter().map(|q| (q.prompt, q.echo)).collect();
+                    ask_secret(ask, title, list).await.ok_or("cancelled")?
+                };
+                step = h.authenticate_keyboard_interactive_respond(answers).await?;
+            }
+        }
+    }
+    for _ in 0..3 {
+        let title = format!("{}@{}", p.user, p.host);
+        let a = ask_secret(ask, title, vec![("Password".into(), false)]).await.ok_or("cancelled")?;
+        if ok(h.authenticate_password(&p.user, a.concat()).await?) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+async fn agent_auth(h: &mut client::Handle<Handler>, user: &str) -> Result<bool> {
+    use keys::agent::client::AgentClient;
+    #[cfg(windows)]
+    let mut agent = match AgentClient::connect_named_pipe(r"\\.\pipe\openssh-ssh-agent").await {
+        Ok(a) => a.dynamic(),
+        Err(_) => AgentClient::connect_pageant().await?.dynamic(),
+    };
+    #[cfg(unix)]
+    let mut agent = AgentClient::connect_env().await?.dynamic();
+    let hash = h.best_supported_rsa_hash().await?.flatten();
+    for id in agent.request_identities().await? {
+        let key = id.public_key().into_owned();
+        if let Ok(AuthResult::Success) = h.authenticate_publickey_with(user, key, hash, &mut agent).await {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}

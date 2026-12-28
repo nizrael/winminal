@@ -1,0 +1,157 @@
+//! Saved connections and settings in one JSON file; passwords are encrypted.
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+
+#[derive(Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct Saved {
+    pub name: String,
+    pub host: String,
+    pub port: u16,
+    pub user: String,
+    /// Encrypted for the current Windows user (DPAPI), in hex.
+    pub secret: Option<String>,
+    pub key_file: String,
+    pub cert_file: String,
+    pub use_agent: bool,
+    pub x11: bool,
+}
+
+impl Default for Saved {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            host: String::new(),
+            port: 22,
+            user: String::new(),
+            secret: None,
+            key_file: String::new(),
+            cert_file: String::new(),
+            use_agent: true,
+            x11: false,
+        }
+    }
+}
+
+impl Saved {
+    pub fn title(&self) -> &str {
+        if self.name.is_empty() { &self.host } else { &self.name }
+    }
+
+    /// Reads `user@host:port`, with user and port optional.
+    pub fn parse(s: &str) -> Option<Self> {
+        let (user, rest) = s.trim().rsplit_once('@').unwrap_or(("", s.trim()));
+        let (host, port) = match rest.rsplit_once(':') {
+            // More than one colon is a bare IPv6 address.
+            Some((h, p)) if !h.contains(':') || h.ends_with(']') => (h, p.parse().ok()?),
+            _ => (rest, 22),
+        };
+        let host = host.trim_start_matches('[').trim_end_matches(']');
+        (!host.is_empty() && !host.contains(char::is_whitespace))
+            .then(|| Self { host: host.into(), user: user.into(), port, ..Default::default() })
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct Settings {
+    pub font_size: f32,
+    pub theme: usize,
+    pub scrollback: usize,
+    pub copy_on_select: bool,
+    pub right_click_paste: bool,
+    pub x11_display: u16,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self { font_size: 14.0, theme: 0, scrollback: 5000, copy_on_select: true, right_click_paste: true, x11_display: 0 }
+    }
+}
+
+#[derive(Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Store {
+    pub connections: Vec<Saved>,
+    pub settings: Settings,
+}
+
+pub fn dir() -> PathBuf {
+    let base = if cfg!(windows) { "APPDATA" } else { "XDG_CONFIG_HOME" };
+    std::env::var_os(base).map(PathBuf::from).unwrap_or_else(std::env::temp_dir).join("Winminal")
+}
+
+impl Store {
+    /// A damaged file is an error, so that it never gets silently overwritten.
+    pub fn load() -> Result<Self, String> {
+        match std::fs::read(dir().join("winminal.json")) {
+            Ok(b) => serde_json::from_slice(&b).map_err(|e| e.to_string()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+
+    pub fn save(&self) -> Result<(), String> {
+        let write = || -> std::io::Result<()> {
+            std::fs::create_dir_all(dir())?;
+            let tmp = dir().join("winminal.json.new");
+            std::fs::write(&tmp, serde_json::to_vec_pretty(self)?)?;
+            std::fs::rename(tmp, dir().join("winminal.json"))
+        };
+        write().map_err(|e| e.to_string())
+    }
+}
+
+#[cfg(windows)]
+fn dpapi(input: &[u8], protect: bool) -> Option<Vec<u8>> {
+    use windows_sys::Win32::Foundation::LocalFree;
+    use windows_sys::Win32::Security::Cryptography::*;
+    let src = CRYPT_INTEGER_BLOB { cbData: input.len() as u32, pbData: input.as_ptr() as *mut u8 };
+    let mut out = CRYPT_INTEGER_BLOB { cbData: 0, pbData: std::ptr::null_mut() };
+    let (n, flag) = (std::ptr::null(), CRYPTPROTECT_UI_FORBIDDEN);
+    unsafe {
+        let ok = if protect {
+            CryptProtectData(&src, n, std::ptr::null(), n.cast(), std::ptr::null(), flag, &mut out)
+        } else {
+            CryptUnprotectData(&src, std::ptr::null_mut(), std::ptr::null(), n.cast(), std::ptr::null(), flag, &mut out)
+        };
+        if ok == 0 {
+            return None;
+        }
+        let v = std::slice::from_raw_parts(out.pbData, out.cbData as usize).to_vec();
+        LocalFree(out.pbData.cast());
+        Some(v)
+    }
+}
+
+/// Passwords are only stored on Windows, where the system can encrypt them.
+#[cfg(not(windows))]
+fn dpapi(_: &[u8], _: bool) -> Option<Vec<u8>> {
+    None
+}
+
+pub fn encrypt(s: &str) -> Option<String> {
+    Some(dpapi(s.as_bytes(), true)?.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+pub fn decrypt(s: &str) -> Option<String> {
+    let bytes: Option<Vec<u8>> =
+        (0..s.len()).step_by(2).map(|i| u8::from_str_radix(s.get(i..i + 2)?, 16).ok()).collect();
+    String::from_utf8(dpapi(&bytes?, false)?).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_quick_connect() {
+        let p = |s| Saved::parse(s).map(|c| (c.user, c.host, c.port));
+        assert_eq!(p("root@10.0.0.1:2222"), Some(("root".into(), "10.0.0.1".into(), 2222)));
+        assert_eq!(p("host"), Some(("".into(), "host".into(), 22)));
+        assert_eq!(p("u@fe80::1"), Some(("u".into(), "fe80::1".into(), 22)));
+        assert_eq!(p("u@[fe80::1]:23"), Some(("u".into(), "fe80::1".into(), 23)));
+        assert_eq!(p("host:abc"), None);
+        assert_eq!(p(" "), None);
+    }
+}
