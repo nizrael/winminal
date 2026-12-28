@@ -1,0 +1,8 @@
+# The llvm-mingw tools must be in PATH; scripts/build-windows.sh takes care of it.
+[target.x86_64-pc-windows-gnullvm]
+linker = "x86_64-w64-mingw32-clang"
+rustflags = ["-C", "target-feature=+crt-static"]
+
+[env]
+CC_x86_64_pc_windows_gnullvm = "x86_64-w64-mingw32-clang"
+AR_x86_64_pc_windows_gnullvm = "llvm-ar"
