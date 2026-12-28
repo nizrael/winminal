@@ -22,6 +22,8 @@ pub struct Theme {
     /// Midnight Commander draw a cyan bar on a blue panel, so these two have to
     /// differ in brightness, and blue has to be dark enough for text on it.
     back: [u32; 8],
+    /// How much of the window backdrop shines through.
+    opacity: f32,
 }
 
 pub const THEMES: [Theme; 3] = [
@@ -33,6 +35,7 @@ pub const THEMES: [Theme; 3] = [
             0x737c8a, 0xe58f96, 0xafcf94, 0xe3cb98, 0x96b8e6, 0xc8aada, 0x90c8ce, 0xe6e9ee,
         ],
         back: [0x0f1115, 0x8c3b44, 0x47683f, 0x86692f, 0x22344f, 0x5f4573, 0x6fa3ab, 0xb6bcc7],
+        opacity: 0.74,
     },
     Theme {
         name: "Classic (PuTTY)",
@@ -42,6 +45,7 @@ pub const THEMES: [Theme; 3] = [
             0x555555, 0xff5555, 0x55ff55, 0xffff55, 0x7d92ff, 0xff55ff, 0x55ffff, 0xffffff,
         ],
         back: [0x000000, 0xbb0000, 0x00bb00, 0xbbbb00, 0x0000bb, 0xbb00bb, 0x00bbbb, 0xbbbbbb],
+        opacity: 1.0,
     },
     Theme {
         name: "Light",
@@ -51,6 +55,7 @@ pub const THEMES: [Theme; 3] = [
             0x586070, 0xbf4d57, 0x4a864f, 0x94701f, 0x3f79c4, 0x915fb3, 0x2f838d, 0x808896,
         ],
         back: [0x2f3540, 0xc96a72, 0x8fc094, 0xe0c37c, 0xdbe6f4, 0xcdb2df, 0x5f9fc4, 0xe3e6eb],
+        opacity: 1.0,
     },
 ];
 
@@ -180,7 +185,7 @@ pub fn show(ui: &mut egui::Ui, s: &Session, st: &mut ViewState, set: &Settings, 
 #[allow(clippy::too_many_arguments)]
 fn paint(ui: &egui::Ui, term: &Term<Proxy>, theme: usize, font: &FontId, rect: Rect, origin: Pos2, cell: Vec2, focused: bool) {
     let p = ui.painter_at(rect);
-    p.rect_filled(rect, 0.0, background(theme));
+    p.rect_filled(rect, crate::look::RADIUS, background(theme).gamma_multiply(THEMES[theme].opacity));
     let content = term.renderable_content();
     let color = |c: Color| {
         let i = match c {

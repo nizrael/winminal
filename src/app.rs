@@ -1,20 +1,13 @@
-//! The window: tabs, the list of connections, dialogs and settings.
+//! The window: session icons, the list of connections, dialogs and settings.
+use crate::look::{self, BUSY, Card, Clicked, DANGER, Icon, Look, MUTED, OK, SessionIcon, primary, secondary};
 use crate::session::{Session, Status};
 use crate::ssh::{Ask, Profile};
 use crate::store::{self, Saved, Store};
 use crate::view::{self, ViewState};
-use eframe::egui::{self, Color32, CornerRadius, Key, Margin, RichText, Stroke, vec2};
+use eframe::egui::{self, Key, Margin, RichText, vec2};
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::Arc;
 use std::time::Duration;
-
-const ACCENT: Color32 = Color32::from_rgb(0x4c, 0x9a, 0xf5);
-const PANEL: Color32 = Color32::from_rgb(0x1b, 0x1f, 0x27);
-const CARD: Color32 = Color32::from_rgb(0x24, 0x29, 0x33);
-const HOVER: Color32 = Color32::from_rgb(0x2e, 0x35, 0x42);
-const TEXT: Color32 = Color32::from_rgb(0xdd, 0xe2, 0xea);
-const MUTED: Color32 = Color32::from_rgb(0x97, 0xa1, 0xb0);
-const DANGER: Color32 = Color32::from_rgb(0xf0, 0x71, 0x7a);
 
 struct Tab {
     id: u64,
@@ -32,6 +25,7 @@ struct Editor {
 }
 
 pub struct App {
+    look: Look,
     rt: tokio::runtime::Handle,
     store: Store,
     /// Set when the settings file could not be read; saving is then disabled.
@@ -50,14 +44,13 @@ pub struct App {
 
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>, rt: tokio::runtime::Handle) -> Self {
-        style(&cc.egui_ctx);
-        fonts(&cc.egui_ctx);
         let (mut store, error) = match Store::load() {
             Ok(s) => (s, None),
             Err(e) => (Store::default(), Some(format!("Can't read the settings file, so changes won't be saved: {e}"))),
         };
         store.settings.theme = store.settings.theme.min(view::THEMES.len() - 1);
         Self {
+            look: Look::new(cc),
             rt, store, broken: error.is_some(), tabs: vec![], active: None, next_id: 0, quick: String::new(), quick_port: "22".into(),
             editor: None, delete: None, settings: false, answers: vec![], error,
         }
@@ -114,35 +107,43 @@ impl App {
         self.tabs.iter().find(|t| Some(t.id) == self.active)
     }
 
-    fn tab_bar(&mut self, ui: &mut egui::Ui) {
+    fn side_bar(&mut self, ui: &mut egui::Ui) {
         let mut close = None;
-        ui.horizontal_centered(|ui| {
-            ui.spacing_mut().item_spacing.x = 4.0;
-            if tab_button(ui, "Connections", None, self.active.is_none(), None) == Clicked::Open {
-                self.active = None;
-            }
-            let right = 90.0;
-            egui::ScrollArea::horizontal().max_width(ui.available_width() - right).show(ui, |ui| {
-                for t in &self.tabs {
+        ui.spacing_mut().item_spacing.y = 6.0;
+        if look::icon_button(ui, Icon::Home, self.active.is_none(), "Connections") {
+            self.active = None;
+        }
+        ui.add_space(4.0);
+        let height = ui.available_height() - 46.0 - 6.0;
+        egui::ScrollArea::vertical().max_height(height).auto_shrink([false; 2])
+            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+            .show(ui, |ui| {
+                for (i, t) in self.tabs.iter().enumerate() {
                     let s = t.session.shared.lock().unwrap();
-                    let dot = match s.status {
-                        Status::Connecting => Color32::from_rgb(0xe6, 0xc0, 0x7b),
-                        Status::Open => Color32::from_rgb(0x7f, 0xc9, 0x6b),
-                        Status::Closed(_) => MUTED,
+                    let (dot, state) = match &s.status {
+                        Status::Connecting => (BUSY, "Connecting"),
+                        Status::Open if s.title.is_empty() => (OK, "Connected"),
+                        Status::Open => (OK, s.title.as_str()),
+                        Status::Closed(why) => (DANGER, why.as_str()),
                     };
-                    match tab_button(ui, t.saved.title(), Some(dot), self.active == Some(t.id), Some(&s.title)) {
+                    let icon = SessionIcon {
+                        title: t.saved.title(),
+                        number: 1 + self.tabs[..i].iter().filter(|o| o.saved.title() == t.saved.title()).count(),
+                        address: &t.saved.address(),
+                        state,
+                        dot,
+                        active: self.active == Some(t.id),
+                    };
+                    match look::session_icon(ui, &icon) {
                         Clicked::Open => self.active = Some(t.id),
                         Clicked::Close => close = Some(t.id),
                         Clicked::No => {}
                     }
                 }
             });
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.add(egui::Button::new(RichText::new("Settings").color(MUTED)).frame(false)).clicked() {
-                    self.settings = true;
-                }
-            });
-        });
+        if look::icon_button(ui, Icon::Sliders, self.settings, "Settings") {
+            self.settings = true;
+        }
         if let Some(id) = close {
             self.close(id);
         }
@@ -151,18 +152,20 @@ impl App {
     fn home(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         let width = ui.available_width().min(680.0);
-        ui.add_space(28.0);
+        ui.add_space(24.0);
         ui.vertical_centered(|ui| ui.allocate_ui(vec2(width, ui.available_height()), |ui| ui.vertical(|ui| {
+            ui.label(RichText::new("Connections").size(26.0).strong());
+            ui.add_space(12.0);
             ui.horizontal(|ui| {
                 let hint = "Host or search";
                 let w = ui.available_width() - 120.0 - 90.0 - 70.0 - 3.0 * 8.0;
-                let edit = ui.add(egui::TextEdit::singleline(&mut self.quick).hint_text(hint).desired_width(w).margin(Margin::symmetric(12, 9)));
+                let edit = ui.add(egui::TextEdit::singleline(&mut self.quick).hint_text(hint).desired_width(w).margin(Margin::symmetric(12, 10)));
                 // Has to be read before the focus is taken back below.
                 let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
                 if !enter && self.editor.is_none() && ctx.memory(|m| m.focused().is_none()) && !self.settings && self.delete.is_none() {
                     edit.request_focus();
                 }
-                let port_edit = ui.add(egui::TextEdit::singleline(&mut self.quick_port).hint_text("Port").desired_width(70.0).margin(Margin::symmetric(12, 9)));
+                let port_edit = ui.add(egui::TextEdit::singleline(&mut self.quick_port).hint_text("Port").desired_width(70.0).margin(Margin::symmetric(12, 10)));
                 let target = self.quick_port.trim().parse().ok().filter(|p| *p > 0).and_then(|p| Saved::parse(&self.quick, p));
                 let enter = enter || port_edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
                 let go = ui.add_enabled(target.is_some(), primary("Connect")).clicked() || enter;
@@ -176,7 +179,7 @@ impl App {
                     self.quick_port = "22".into();
                     self.connect(&ctx, c);
                 }
-                if ui.add(egui::Button::new("New…").min_size(vec2(90.0, 36.0))).clicked() {
+                if ui.add(egui::Button::new("New…").min_size(vec2(90.0, 38.0))).clicked() {
                     let value = target_for_new(&self.quick, &self.quick_port);
                     self.edit(None, value);
                 }
@@ -186,15 +189,14 @@ impl App {
             let mut action = None;
             egui::ScrollArea::vertical().show(ui, |ui| {
                 for (i, c) in self.store.connections.iter().enumerate() {
-                    let at = if c.user.is_empty() { "" } else { "@" };
-                    let address = format!("{}{at}{}:{}", c.user, c.host, c.port);
+                    let address = c.address();
                     if !c.title().to_lowercase().contains(&q) && !address.to_lowercase().contains(&q) {
                         continue;
                     }
-                    if let Some(a) = card(ui, i, c.title(), &address) {
+                    if let Some(a) = look::card(ui, i, c.title(), &address) {
                         action = Some((i, a));
                     }
-                    ui.add_space(6.0);
+                    ui.add_space(4.0);
                 }
             });
             if self.store.connections.is_empty() {
@@ -216,7 +218,7 @@ impl App {
     fn editor_dialog(&mut self, ctx: &egui::Context) {
         let Some(e) = &mut self.editor else { return };
         let (mut save, mut cancel) = (false, false);
-        let r = modal(ctx, "editor", if e.index.is_some() { "Edit connection" } else { "New connection" }, |ui| {
+        let r = self.look.modal(ctx, "editor", if e.index.is_some() { "Edit connection" } else { "New connection" }, |ui| {
             let field = |ui: &mut egui::Ui, label: &str, v: &mut String, hint: &str, secret: bool| {
                 ui.label(RichText::new(label).color(MUTED));
                 ui.add(egui::TextEdit::singleline(v).hint_text(hint).password(secret).desired_width(300.0).margin(Margin::symmetric(8, 6)));
@@ -269,7 +271,7 @@ impl App {
     fn delete_dialog(&mut self, ctx: &egui::Context) {
         let Some(i) = self.delete else { return };
         let (mut yes, mut no) = (false, false);
-        let r = modal(ctx, "delete", "Delete connection?", |ui| {
+        let r = self.look.modal(ctx, "delete", "Delete connection?", |ui| {
             ui.label(self.store.connections[i].title());
             ui.add_space(12.0);
             ui.horizontal(|ui| {
@@ -293,7 +295,7 @@ impl App {
         let before = self.store.settings.clone();
         let s = &mut self.store.settings;
         let mut done = false;
-        let r = modal(ctx, "settings", "Settings", |ui| {
+        let r = self.look.modal(ctx, "settings", "Settings", |ui| {
             egui::Grid::new("settings").num_columns(2).spacing([18.0, 10.0]).show(ui, |ui| {
                 ui.label("Terminal colors");
                 egui::ComboBox::from_id_salt("theme").width(200.0).selected_text(view::THEMES[s.theme].name).show_ui(ui, |ui| {
@@ -337,7 +339,7 @@ impl App {
             match ask {
                 Ask::HostKey { algorithm, fingerprint, changed, .. } => {
                     let title = if *changed { "The server key has changed!" } else { "New server" };
-                    no |= modal(ctx, "hostkey", title, |ui| {
+                    no |= self.look.modal(ctx, "hostkey", title, |ui| {
                         if *changed {
                             ui.colored_label(DANGER, "This address used a different key before. The server may have been reinstalled,\nor someone may be intercepting the connection. If unsure, don't connect.");
                         } else {
@@ -355,7 +357,7 @@ impl App {
                 Ask::Secret { title, prompts, .. } => {
                     answers.resize(prompts.len(), String::new());
                     let title = match title.as_str() { "" => "Log in", t => t };
-                    no |= modal(ctx, "secret", title, |ui| {
+                    no |= self.look.modal(ctx, "secret", title, |ui| {
                         let enter = ui.input(|i| i.key_pressed(Key::Enter));
                         let last = prompts.len() - 1;
                         let mut next = false;
@@ -388,7 +390,7 @@ impl App {
                 answers.clear();
             }
         } else if let Some(q) = shared.replace.front() {
-            no |= modal(ctx, "replace", "Replace files?", |ui| {
+            no |= self.look.modal(ctx, "replace", "Replace files?", |ui| {
                 ui.label(format!("Already in {}:", q.dir));
                 for n in q.names.iter().take(8) {
                     ui.label(RichText::new(n).monospace());
@@ -409,6 +411,8 @@ impl App {
     }
 
     fn status_bar(&mut self, ui: &mut egui::Ui) {
+        // Text and buttons of one row are centered on the same line.
+        ui.spacing_mut().interact_size.y = 30.0;
         let mut reconnect = false;
         let mut clear_error = false;
         if let Some(e) = &self.error {
@@ -491,20 +495,27 @@ impl eframe::App for App {
         }
     }
 
+    fn on_exit(&mut self, gl: Option<&eframe::glow::Context>) {
+        self.look.destroy(gl);
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
-        let bar = egui::Frame::new().fill(PANEL).inner_margin(Margin::symmetric(8, 0));
-        egui::Panel::top("tabs").frame(bar).exact_size(42.0).show_separator_line(false).show(ui, |ui| self.tab_bar(ui));
+        self.look.paint_backdrop(ui);
+        let gap = look::GAP;
+        let bar = look::glass().inner_margin(Margin::symmetric(0, 8)).outer_margin(Margin { right: 0, ..Margin::same(gap) });
+        egui::Panel::left("sessions").frame(bar).exact_size(78.0).resizable(false).show_separator_line(false).show(ui, |ui| self.side_bar(ui));
         if self.has_status() {
-            let f = egui::Frame::new().fill(PANEL).inner_margin(Margin::symmetric(12, 7));
+            let f = look::glass().inner_margin(Margin::symmetric(14, 8)).outer_margin(Margin { top: 0, ..Margin::same(gap) });
             egui::Panel::bottom("status").frame(f).show_separator_line(false).show(ui, |ui| self.status_bar(ui));
         }
         let focused = !self.dialog_open() && !egui::Popup::is_any_open(&ctx);
-        let fill = if self.active.is_some() { view::background(self.store.settings.theme) } else { PANEL };
-        egui::CentralPanel::no_frame().frame(egui::Frame::new().fill(fill)).show(ui, |ui| {
+        egui::CentralPanel::no_frame().frame(egui::Frame::new().inner_margin(gap)).show(ui, |ui| {
             match self.tabs.iter_mut().find(|t| Some(t.id) == self.active) {
                 Some(t) => {
+                    let rect = ui.max_rect();
                     ui.push_id(t.id, |ui| view::show(ui, &t.session, &mut t.view, &self.store.settings, focused));
+                    look::edge(ui.painter(), rect);
                 }
                 None => self.home(ui),
             }
@@ -531,149 +542,4 @@ fn size(b: u64) -> String {
         1_048_576..1_073_741_824 => format!("{:.1} MB", b as f64 / 1_048_576.0),
         _ => format!("{:.2} GB", b as f64 / 1_073_741_824.0),
     }
-}
-
-fn primary(text: &str) -> egui::Button<'_> {
-    egui::Button::new(RichText::new(text).color(Color32::from_rgb(0x0b, 0x17, 0x28)).strong()).fill(ACCENT).min_size(vec2(120.0, 36.0))
-}
-
-fn secondary(text: &str) -> egui::Button<'_> {
-    egui::Button::new(text).min_size(vec2(100.0, 36.0))
-}
-
-/// Shows a dialog; true when it was dismissed with Escape or a click outside.
-fn modal(ctx: &egui::Context, id: &str, title: &str, content: impl FnOnce(&mut egui::Ui)) -> bool {
-    let frame = egui::Frame::new().fill(PANEL).inner_margin(20).corner_radius(10).stroke(Stroke::new(1.0, HOVER));
-    let r = egui::Modal::new(egui::Id::unique(id)).frame(frame).show(ctx, |ui| {
-        ui.label(RichText::new(title).size(18.0).strong());
-        ui.add_space(10.0);
-        content(ui);
-    });
-    r.should_close()
-}
-
-#[derive(PartialEq)]
-enum Clicked {
-    No,
-    Open,
-    Close,
-}
-
-fn tab_button(ui: &mut egui::Ui, title: &str, dot: Option<Color32>, active: bool, hover: Option<&str>) -> Clicked {
-    let short: String = if title.chars().count() > 24 { title.chars().take(23).chain(['…']).collect() } else { title.into() };
-    let text = ui.painter().layout_no_wrap(short, egui::FontId::proportional(14.0), if active { TEXT } else { MUTED });
-    let (left, right) = if dot.is_some() { (24.0, 30.0) } else { (14.0, 14.0) };
-    let (rect, resp) = ui.allocate_exact_size(vec2(text.size().x + left + right, 32.0), egui::Sense::click());
-    let fill = if active { CARD } else if resp.hovered() { HOVER } else { Color32::TRANSPARENT };
-    ui.painter().rect_filled(rect, 7.0, fill);
-    ui.painter().galley(egui::pos2(rect.left() + left, rect.center().y - text.size().y / 2.0), text, TEXT);
-    let Some(dot) = dot else {
-        return if resp.clicked() { Clicked::Open } else { Clicked::No };
-    };
-    ui.painter().circle_filled(egui::pos2(rect.left() + 13.0, rect.center().y), 3.5, dot);
-    let x = egui::Rect::from_center_size(egui::pos2(rect.right() - 15.0, rect.center().y), vec2(20.0, 20.0));
-    let close = ui.interact(x, resp.id.with("close"), egui::Sense::click());
-    if close.hovered() {
-        ui.painter().rect_filled(x, 5.0, HOVER);
-    }
-    if active || resp.hovered() || close.hovered() {
-        let c = x.center();
-        for d in [vec2(3.5, 3.5), vec2(3.5, -3.5)] {
-            ui.painter().line_segment([c - d, c + d], Stroke::new(1.3, MUTED));
-        }
-    }
-    let result = if close.clicked() || resp.middle_clicked() {
-        Clicked::Close
-    } else if resp.clicked() {
-        Clicked::Open
-    } else {
-        Clicked::No
-    };
-    if let Some(h) = hover.filter(|h| !h.is_empty()) {
-        resp.on_hover_text(h);
-    }
-    result
-}
-
-enum Card {
-    Connect,
-    Edit,
-    Delete,
-}
-
-fn card(ui: &mut egui::Ui, i: usize, title: &str, address: &str) -> Option<Card> {
-    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 58.0), egui::Sense::click());
-    ui.painter().rect_filled(rect, 8.0, if resp.contains_pointer() { HOVER } else { CARD });
-    let p = ui.painter().with_clip_rect(rect.with_max_x(rect.right() - 170.0));
-    p.text(rect.min + vec2(16.0, 10.0), egui::Align2::LEFT_TOP, title, egui::FontId::proportional(15.5), TEXT);
-    p.text(rect.min + vec2(16.0, 33.0), egui::Align2::LEFT_TOP, address, egui::FontId::proportional(12.5), MUTED);
-    let mut action = resp.clicked().then_some(Card::Connect);
-    let inner = egui::UiBuilder::new().id_salt(i).max_rect(rect.shrink(12.0)).layout(egui::Layout::right_to_left(egui::Align::Center));
-    let mut ui = ui.new_child(inner);
-    if ui.button("Delete").clicked() {
-        action = Some(Card::Delete);
-    }
-    if ui.button("Edit").clicked() {
-        action = Some(Card::Edit);
-    }
-    action
-}
-
-fn style(ctx: &egui::Context) {
-    ctx.set_theme(egui::Theme::Dark);
-    ctx.all_styles_mut(|s| {
-        s.spacing.button_padding = vec2(10.0, 6.0);
-        s.spacing.item_spacing = vec2(8.0, 6.0);
-        s.animation_time = 0.0;
-        for (_, f) in s.text_styles.iter_mut() {
-            if f.size == 12.5 || f.size == 13.0 {
-                f.size = 14.0;
-            }
-        }
-        let v = &mut s.visuals;
-        v.override_text_color = Some(TEXT);
-        v.panel_fill = PANEL;
-        v.window_fill = PANEL;
-        // Blinking would redraw the window for nothing.
-        v.text_cursor.blink = false;
-        v.extreme_bg_color = Color32::from_rgb(0x12, 0x15, 0x1b);
-        v.selection.bg_fill = Color32::from_rgb(0x2b, 0x50, 0x80);
-        v.window_stroke = Stroke::new(1.0, HOVER);
-        for (w, fill) in [
-            (&mut v.widgets.inactive, CARD),
-            (&mut v.widgets.hovered, HOVER),
-            (&mut v.widgets.active, HOVER),
-            (&mut v.widgets.open, HOVER),
-        ] {
-            w.weak_bg_fill = fill;
-            w.bg_fill = fill;
-            w.bg_stroke = Stroke::new(1.0, HOVER);
-            w.corner_radius = CornerRadius::same(7);
-            w.expansion = 0.0;
-        }
-    });
-}
-
-/// System fonts look native and keep the program small.
-fn fonts(ctx: &egui::Context) {
-    let find = |names: &[&str]| {
-        let dir = if cfg!(windows) {
-            std::path::PathBuf::from(std::env::var_os("WINDIR").unwrap_or("C:\\Windows".into())).join("Fonts")
-        } else {
-            "/usr/share/fonts/truetype/dejavu".into()
-        };
-        names.iter().find_map(|n| std::fs::read(dir.join(n)).ok())
-    };
-    let mut f = egui::FontDefinitions::default();
-    for (family, names) in [
-        (egui::FontFamily::Monospace, &["CascadiaMono.ttf", "consola.ttf", "DejaVuSansMono.ttf"][..]),
-        (egui::FontFamily::Proportional, &["segoeui.ttf", "DejaVuSans.ttf"][..]),
-    ] {
-        if let Some(bytes) = find(names) {
-            let name = format!("system-{family}");
-            f.font_data.insert(name.clone(), Arc::new(egui::FontData::from_owned(bytes)));
-            f.families.get_mut(&family).unwrap().insert(0, name);
-        }
-    }
-    ctx.set_fonts(f);
 }

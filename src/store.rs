@@ -38,6 +38,11 @@ impl Saved {
         if self.name.is_empty() { &self.host } else { &self.name }
     }
 
+    pub fn address(&self) -> String {
+        let at = if self.user.is_empty() { "" } else { "@" };
+        format!("{}{at}{}:{}", self.user, self.host, self.port)
+    }
+
     /// Reads `host`, also as `user@host:port`; `port` is used if none is given.
     pub fn parse(s: &str, port: u16) -> Option<Self> {
         let (user, rest) = s.trim().rsplit_once('@').unwrap_or(("", s.trim()));
