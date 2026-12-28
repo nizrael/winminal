@@ -18,16 +18,21 @@ pub struct Theme {
     cursor: u32,
     select: u32,
     ansi: [u32; 16],
+    /// The first eight colors when used as a background. Programs such as
+    /// Midnight Commander draw a cyan bar on a blue panel, so these two have to
+    /// differ in brightness, and blue has to be dark enough for text on it.
+    back: [u32; 8],
 }
 
 pub const THEMES: [Theme; 3] = [
     Theme {
         name: "Dark",
-        fg: 0xd5d9e0, bg: 0x15181e, cursor: 0x6cb6ff, select: 0x2f4562,
+        fg: 0xc8cdd6, bg: 0x171a20, cursor: 0x7aa2d8, select: 0x2f4562,
         ansi: [
-            0x2a2f38, 0xf0717a, 0x8fce7e, 0xe6c07b, 0x6cb6ff, 0xc792ea, 0x5fd0d0, 0xc3c9d4,
-            0x66707f, 0xff8f96, 0xa9e39a, 0xf5d796, 0x95ccff, 0xdcb1f7, 0x8ae6e6, 0xf4f6f9,
+            0x3a404b, 0xd9777f, 0x98bb7c, 0xd3b67c, 0x7aa2d8, 0xb492c8, 0x74b3ba, 0xb6bcc7,
+            0x737c8a, 0xe58f96, 0xafcf94, 0xe3cb98, 0x96b8e6, 0xc8aada, 0x90c8ce, 0xe6e9ee,
         ],
+        back: [0x0f1115, 0x8c3b44, 0x47683f, 0x86692f, 0x22344f, 0x5f4573, 0x6fa3ab, 0xb6bcc7],
     },
     Theme {
         name: "Classic (PuTTY)",
@@ -36,14 +41,16 @@ pub const THEMES: [Theme; 3] = [
             0x000000, 0xbb0000, 0x00bb00, 0xbbbb00, 0x4a6cff, 0xbb00bb, 0x00bbbb, 0xbbbbbb,
             0x555555, 0xff5555, 0x55ff55, 0xffff55, 0x7d92ff, 0xff55ff, 0x55ffff, 0xffffff,
         ],
+        back: [0x000000, 0xbb0000, 0x00bb00, 0xbbbb00, 0x0000bb, 0xbb00bb, 0x00bbbb, 0xbbbbbb],
     },
     Theme {
         name: "Light",
-        fg: 0x2b303b, bg: 0xfafbfc, cursor: 0x1f6feb, select: 0xc4dcfb,
+        fg: 0x2f3540, bg: 0xf7f8fa, cursor: 0x3b72b9, select: 0xc4dcfb,
         ansi: [
-            0x2b303b, 0xc0303a, 0x2c7a34, 0x8a6100, 0x1f5fbf, 0x8740b0, 0x0f7480, 0x6b7280,
-            0x586070, 0xd1434d, 0x3a8f43, 0xa27300, 0x2f74dd, 0x9d55c7, 0x168896, 0x9aa1ad,
+            0x2f3540, 0xb0404a, 0x3f7a45, 0x856214, 0x336bb0, 0x8250a3, 0x23757f, 0x6b7280,
+            0x586070, 0xbf4d57, 0x4a864f, 0x94701f, 0x3f79c4, 0x915fb3, 0x2f838d, 0x808896,
         ],
+        back: [0x2f3540, 0xc96a72, 0x8fc094, 0xe0c37c, 0xdbe6f4, 0xcdb2df, 0x5f9fc4, 0xe3e6eb],
     },
 ];
 
@@ -77,6 +84,28 @@ fn palette(theme: usize, i: usize) -> Color32 {
 pub fn palette_rgb(theme: usize, i: usize) -> Rgb {
     let c = palette(theme, i);
     Rgb { r: c.r(), g: c.g(), b: c.b() }
+}
+
+/// WCAG contrast ratio, from 1 (same) to 21 (black on white).
+fn contrast(a: Color32, b: Color32) -> f32 {
+    let lum = |c: Color32| {
+        let [r, g, b, _] = egui::Rgba::from(c).to_array();
+        0.2126 * r + 0.7152 * g + 0.0722 * b
+    };
+    let (a, b) = (lum(a), lum(b));
+    (a.max(b) + 0.05) / (a.min(b) + 0.05)
+}
+
+/// Moves a text color towards black or white until it can be read on `bg`.
+fn readable(fg: Color32, bg: Color32) -> Color32 {
+    let ends = [Color32::BLACK, Color32::WHITE];
+    // Keep light text light where that is possible.
+    let lighter = contrast(fg, ends[0]) >= contrast(bg, ends[0]);
+    let mut end = ends[lighter as usize];
+    if contrast(end, bg) < 4.5 {
+        end = ends[!lighter as usize];
+    }
+    (0..=10).map(|i| fg.lerp_to_gamma(end, i as f32 / 10.0)).find(|c| contrast(*c, bg) >= 4.5).unwrap_or(end)
 }
 
 /// What the view remembers between frames.
@@ -176,6 +205,8 @@ fn paint(ui: &egui::Ui, term: &Term<Proxy>, theme: usize, font: &FontId, rect: R
     let look = Flags::ALL_UNDERLINES | Flags::STRIKEOUT | Flags::ITALIC;
     let mut runs: Vec<Run> = vec![];
     let mut fills: Vec<(i32, usize, usize, Color32)> = vec![];
+    // Most neighbours share their colors, so the last answer is usually right.
+    let mut last = (Color32::TRANSPARENT, Color32::TRANSPARENT, Color32::TRANSPARENT);
     for item in content.display_iter {
         let (line, col) = (item.point.line.0, item.point.column.0);
         let flags = item.cell.flags;
@@ -185,7 +216,12 @@ fn paint(ui: &egui::Ui, term: &Term<Proxy>, theme: usize, font: &FontId, rect: R
         {
             fg = Color::Named(n.to_bright());
         }
-        let (mut fg, mut bg) = (color(fg), color(item.cell.bg));
+        let back = |c: Color| match c {
+            Color::Named(n) if (n as usize) < 8 && content.colors[n as usize].is_none() => rgb(THEMES[theme].back[n as usize]),
+            Color::Indexed(i) if i < 8 && content.colors[i as usize].is_none() => rgb(THEMES[theme].back[i as usize]),
+            c => color(c),
+        };
+        let (mut fg, mut bg) = (color(fg), back(item.cell.bg));
         if flags.contains(Flags::DIM) {
             fg = fg.gamma_multiply(0.7);
         }
@@ -196,6 +232,10 @@ fn paint(ui: &egui::Ui, term: &Term<Proxy>, theme: usize, font: &FontId, rect: R
             bg = rgb(THEMES[theme].select);
         }
         if bg != background(theme) {
+            if (last.0, last.1) != (fg, bg) {
+                last = (fg, bg, readable(fg, bg));
+            }
+            fg = last.2;
             match fills.last_mut() {
                 Some(f) if f.0 == line && f.2 == col && f.3 == bg => f.2 += 1,
                 _ => fills.push((line, col, col + 1, bg)),
@@ -522,6 +562,21 @@ fn menu(s: &Session, st: &mut ViewState, resp: &egui::Response) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn themes_are_readable() {
+        for t in &THEMES {
+            // Midnight Commander: the cursor bar has to stand out from the panel.
+            let bar = contrast(rgb(t.back[6]), rgb(t.back[4]));
+            assert!(bar >= 2.2, "{}: bar {bar}", t.name);
+            for bg in t.back {
+                for fg in t.ansi {
+                    let c = contrast(readable(rgb(fg), rgb(bg)), rgb(bg));
+                    assert!(c >= 4.5, "{}: {fg:06x} on {bg:06x} is {c}", t.name);
+                }
+            }
+        }
+    }
 
     #[test]
     fn keys() {
