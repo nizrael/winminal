@@ -137,3 +137,35 @@ async fn x11_reaches_local_display_without_cookie() {
     }
     panic!("{out}");
 }
+
+/// Logs in with a key from the test server, without any password.
+async fn key_login(name: &str, secret: Option<&'static str>) {
+    let dir = temp(name);
+    let c = Connection::open(&profile(name), accept()).await.unwrap();
+    let s = sftp(&c).await.unwrap();
+    for f in [name.to_owned(), format!("{name}-cert.pub")] {
+        if let Ok(b) = s.read(format!("/keys/{f}")).await {
+            std::fs::write(dir.join(f), b).unwrap();
+        }
+    }
+    let p = Profile { password: None, key_file: Some(dir.join(name)), ..profile(name) };
+    let ask: Asker = Arc::new(move |a| {
+        if let (Ask::Secret { title, reply, .. }, Some(s)) = (a, secret) {
+            assert!(title.contains("Passphrase"), "asked for {title}");
+            let _ = reply.send(vec![s.into()]);
+        }
+    });
+    let c = Connection::open(&p, ask).await.unwrap_or_else(|e| panic!("{name}: {e}"));
+    assert_eq!(c.exec("whoami").await.unwrap(), "test\n");
+}
+
+#[tokio::test]
+async fn logs_in_with_keys_and_certificate() {
+    tokio::join!(
+        key_login("plain", None),
+        key_login("rsa", None),
+        key_login("locked", Some("secret")),
+        key_login("plain.ppk", None),
+        key_login("signed", None),
+    );
+}
