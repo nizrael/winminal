@@ -320,6 +320,7 @@ pub fn avatar(p: &egui::Painter, rect: Rect, title: &str, strong: bool) {
 pub enum Icon {
     Home,
     Sliders,
+    Update,
 }
 
 /// A square button of the side bar. Icons are drawn, so they need no font.
@@ -339,6 +340,12 @@ pub fn icon_button(ui: &mut egui::Ui, icon: Icon, active: bool, hint: &str) -> b
         Icon::Home => {
             p.line(vec![at(-10.0, 0.0), at(0.0, -9.0), at(10.0, 0.0)], line);
             p.line(vec![at(-7.0, -2.0), at(-7.0, 9.0), at(7.0, 9.0), at(7.0, -2.0)], line);
+        }
+        Icon::Update => {
+            let line = Stroke::new(1.9, ACCENT);
+            p.line_segment([at(0.0, -9.0), at(0.0, 4.0)], line);
+            p.line(vec![at(-5.0, -1.0), at(0.0, 4.0), at(5.0, -1.0)], line);
+            p.line(vec![at(-9.0, 5.0), at(-9.0, 9.0), at(9.0, 9.0), at(9.0, 5.0)], line);
         }
         Icon::Sliders => {
             for (y, knob) in [(-7.0, 4.0), (0.0, -4.0), (7.0, 2.0)] {

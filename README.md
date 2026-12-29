@@ -1,10 +1,26 @@
 # Winminal
 
+*A light SSH client for Windows in pure Rust. Copy files and folders between
+Explorer and a server with the ordinary clipboard, right from the terminal.
+[Download](https://github.com/nizrael/winminal/releases/latest)*
+
+![Winminal](docs/terminal.png)
+
 Лёгкий SSH-клиент для Windows на чистом Rust. Главная идея: файлы и папки
 копируются между Проводником и сервером через обычный буфер обмена, прямо из
 терминала, без отдельной файловой панели.
 
 Интерфейс программы на английском языке.
+
+## Установка
+
+Скачай `winminal.exe` со страницы
+[Releases](https://github.com/nizrael/winminal/releases/latest) и запусти,
+установка не нужна. Программа не подписана сертификатом Windows, поэтому при
+первом запуске SmartScreen может предупредить: «Подробнее» → «Выполнить в любом случае».
+
+О новых версиях программа сообщает сама (проверку можно отключить) и ставит их
+только по кнопке. Каждое обновление проверяется по цифровой подписи.
 
 ## Возможности
 
@@ -67,4 +83,15 @@ scripts/test.sh --screen /tmp/shots # ещё и снимки окна
 | `src/load.rs` | полоса с загрузкой сервера |
 | `src/dpi.rs` | переход окна между экранами с разным масштабом |
 | `src/import.rs` | чтение подключений PuTTY и WinSCP |
+| `src/update.rs` | проверка и установка новых версий |
 | `src/store.rs` | хранение подключений и паролей |
+
+## Выпуск версии
+
+Поднять `version` в `Cargo.toml`, сделать коммит и запустить
+`scripts/release.sh <файл с описанием>`. Нужны вход в `gh` и ключ подписи
+(`~/.config/winminal-release/key.pem`), в репозитории его нет.
+
+## Лицензия
+
+[MIT](LICENSE)

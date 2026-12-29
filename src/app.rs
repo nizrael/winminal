@@ -5,6 +5,7 @@ use crate::look::{self, BUSY, Card, Clicked, DANGER, Icon, Look, MUTED, OK, Sess
 use crate::session::{Load, Session, Status};
 use crate::ssh::{Ask, Profile};
 use crate::store::{self, Saved, Store};
+use crate::update::{self, State, Updater};
 use crate::view::{self, ViewState};
 use eframe::egui::{self, Key, Margin, RichText, vec2};
 use std::sync::atomic::Ordering::Relaxed;
@@ -45,6 +46,9 @@ pub struct App {
     answers: Vec<String>,
     error: Option<String>,
     hidden: bool,
+    updater: Updater,
+    /// Whether the dialog about a new version is open.
+    update: bool,
 }
 
 impl App {
@@ -57,10 +61,12 @@ impl App {
         store.settings.transparency = store.settings.transparency.min(store::MAX_TRANSPARENCY);
         let look = Look::new(cc);
         look.set_transparent(store.settings.transparency > 0);
+        let ctx = cc.egui_ctx.clone();
+        let updater = Updater::new(rt.clone(), store.settings.check_updates, Arc::new(move || ctx.request_repaint()));
         Self {
             look,
             rt, store, broken: error.is_some(), tabs: vec![], active: None, next_id: 0, quick: String::new(), quick_port: "22".into(),
-            editor: None, delete: None, settings: false, import: None, answers: vec![], error, hidden: false,
+            editor: None, delete: None, settings: false, import: None, answers: vec![], error, hidden: false, updater, update: false,
         }
     }
 
@@ -105,7 +111,7 @@ impl App {
     }
 
     fn dialog_open(&self) -> bool {
-        self.editor.is_some() || self.settings || self.import.is_some() || self.delete.is_some() || self.active_tab().is_some_and(|t| {
+        self.editor.is_some() || self.settings || self.import.is_some() || self.update || self.delete.is_some() || self.active_tab().is_some_and(|t| {
             let s = t.session.shared.lock().unwrap();
             !s.asks.is_empty() || !s.replace.is_empty()
         })
@@ -122,7 +128,8 @@ impl App {
             self.active = None;
         }
         ui.add_space(4.0);
-        let height = ui.available_height() - 46.0 - 6.0;
+        let news = matches!(self.updater.state(), State::Found(_) | State::Loading(..) | State::Failed(..));
+        let height = ui.available_height() - (46.0 + 6.0) * if news { 2.0 } else { 1.0 };
         egui::ScrollArea::vertical().max_height(height).auto_shrink([false; 2])
             .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
             .show(ui, |ui| {
@@ -149,6 +156,9 @@ impl App {
                     }
                 }
             });
+        if news && look::icon_button(ui, Icon::Update, self.update, "New version") {
+            self.update = true;
+        }
         if look::icon_button(ui, Icon::Sliders, self.settings, "Settings") {
             self.settings = true;
         }
@@ -170,7 +180,7 @@ impl App {
                 let edit = ui.add(egui::TextEdit::singleline(&mut self.quick).hint_text(hint).desired_width(w).margin(Margin::symmetric(12, 10)));
                 // Has to be read before the focus is taken back below.
                 let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-                if !enter && self.editor.is_none() && ctx.memory(|m| m.focused().is_none()) && !self.settings && self.import.is_none() && self.delete.is_none() {
+                if !enter && self.editor.is_none() && ctx.memory(|m| m.focused().is_none()) && !self.settings && self.import.is_none() && !self.update && self.delete.is_none() {
                     edit.request_focus();
                 }
                 let port_edit = ui.add(egui::TextEdit::singleline(&mut self.quick_port).hint_text("Port").desired_width(70.0).margin(Margin::symmetric(12, 10)));
@@ -302,7 +312,8 @@ impl App {
         }
         let before = self.store.settings.clone();
         let s = &mut self.store.settings;
-        let (mut done, mut import) = (false, false);
+        let (mut done, mut import, mut news) = (false, false, false);
+        let updater = &self.updater;
         let r = self.look.modal(ctx, "settings", "Settings", |ui| {
             egui::Grid::new("settings").num_columns(2).spacing([18.0, 10.0]).show(ui, |ui| {
                 ui.label("Terminal colors");
@@ -330,6 +341,30 @@ impl App {
             ui.checkbox(&mut s.right_click_paste, "Right click pastes text; Shift + right click opens the menu");
             ui.checkbox(&mut s.server_load, "Show the load of the server below the terminal");
             ui.label(RichText::new("Scrollback changes apply to new connections.").color(MUTED).small());
+            ui.separator();
+            ui.checkbox(&mut s.check_updates, "Check for updates at start and once a day");
+            ui.horizontal(|ui| {
+                let state = updater.state();
+                let text = match &state {
+                    State::Unknown(None) => String::new(),
+                    State::Unknown(Some(e)) => e.chars().take(80).collect(),
+                    State::Checking => "Checking…".into(),
+                    State::Latest => "This is the latest version".into(),
+                    State::Found(r) | State::Loading(r, _) | State::Failed(r, _) => format!("Version {} is available", r.version),
+                    State::Installed => "Restarting…".into(),
+                };
+                match state {
+                    State::Found(_) | State::Loading(..) | State::Failed(..) => news = ui.button("Show").clicked(),
+                    State::Unknown(_) | State::Latest => {
+                        if ui.button("Check now").clicked() {
+                            updater.check();
+                        }
+                    }
+                    _ => {}
+                }
+                ui.label(RichText::new(format!("Winminal {}", update::VERSION)));
+                ui.add(egui::Label::new(RichText::new(text).color(MUTED)).truncate());
+            });
             ui.add_space(12.0);
             ui.horizontal(|ui| {
                 done = ui.add(primary("Done")).clicked();
@@ -339,10 +374,12 @@ impl App {
         if before.transparency != self.store.settings.transparency {
             self.look.set_transparent(self.store.settings.transparency > 0);
         }
-        if before != self.store.settings && !ctx.input(|i| i.pointer.any_down()) || done || r || import {
+        if before != self.store.settings && !ctx.input(|i| i.pointer.any_down()) || done || r || import || news {
+            self.updater.auto.store(self.store.settings.check_updates, Relaxed);
             self.save();
         }
-        if done || r || import {
+        self.update |= news;
+        if done || r || import || news {
             self.settings = false;
         }
         if import {
@@ -352,6 +389,56 @@ impl App {
                 list.push((f, new));
             }
             self.import = Some(list);
+        }
+    }
+
+    fn update_dialog(&mut self, ctx: &egui::Context) {
+        let state = self.updater.state();
+        if state == State::Installed {
+            return ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+        if !self.update {
+            return;
+        }
+        let (State::Found(release) | State::Loading(release, _) | State::Failed(release, _)) = &state else {
+            self.update = false;
+            return;
+        };
+        let (mut yes, mut no) = (false, false);
+        let sessions = self.tabs.iter().filter(|t| t.session.shared.lock().unwrap().status == Status::Open).count();
+        let r = self.look.modal(ctx, "update", &format!("Winminal {} is available", release.version), |ui| {
+            ui.set_width(420.0);
+            ui.label(RichText::new(format!("You have version {}.", update::VERSION)).color(MUTED));
+            if !release.notes.trim().is_empty() {
+                ui.add_space(6.0);
+                egui::ScrollArea::vertical().max_height(220.0).auto_shrink([false, true]).show(ui, |ui| ui.label(release.notes.trim()));
+            }
+            ui.add_space(6.0);
+            match &state {
+                State::Loading(_, bytes) => {
+                    let (done, total) = (bytes.done.load(Relaxed), bytes.total.load(Relaxed));
+                    ui.add(egui::ProgressBar::new(done as f32 / total.max(1) as f32).text(format!("{} of {}", size(done), size(total))));
+                    ctx.request_repaint_after(Duration::from_millis(200));
+                }
+                State::Failed(_, e) => {
+                    ui.colored_label(DANGER, e.as_str());
+                }
+                _ => {}
+            }
+            if sessions > 0 {
+                ui.colored_label(BUSY, format!("Winminal will restart; open sessions: {sessions}. They will be closed."));
+            }
+            ui.add_space(12.0);
+            ui.horizontal(|ui| {
+                let loading = matches!(state, State::Loading(..));
+                yes = ui.add_enabled(!loading, primary("Update and restart")).clicked();
+                no = ui.add(secondary(if loading { "Hide" } else { "Later" })).clicked();
+            });
+        });
+        if yes {
+            self.updater.install();
+        } else if no || r {
+            self.update = false;
         }
     }
 
@@ -627,6 +714,7 @@ impl eframe::App for App {
         self.delete_dialog(&ctx);
         self.settings_dialog(&ctx);
         self.import_dialog(&ctx);
+        self.update_dialog(&ctx);
         self.question_dialog(&ctx);
         // A dialog or menu came or went: give or take the keyboard right away.
         if focused != (!self.dialog_open() && !egui::Popup::is_any_open(&ctx)) {
