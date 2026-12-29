@@ -1,4 +1,5 @@
 //! The window: session icons, the list of connections, dialogs and settings.
+use crate::import::{self, Found};
 use crate::load;
 use crate::look::{self, BUSY, Card, Clicked, DANGER, Icon, Look, MUTED, OK, SessionIcon, primary, secondary};
 use crate::session::{Load, Session, Status};
@@ -39,6 +40,8 @@ pub struct App {
     editor: Option<Editor>,
     delete: Option<usize>,
     settings: bool,
+    /// Connections of other programs, and which of them to take.
+    import: Option<Vec<(Found, bool)>>,
     answers: Vec<String>,
     error: Option<String>,
     hidden: bool,
@@ -57,7 +60,7 @@ impl App {
         Self {
             look,
             rt, store, broken: error.is_some(), tabs: vec![], active: None, next_id: 0, quick: String::new(), quick_port: "22".into(),
-            editor: None, delete: None, settings: false, answers: vec![], error, hidden: false,
+            editor: None, delete: None, settings: false, import: None, answers: vec![], error, hidden: false,
         }
     }
 
@@ -102,7 +105,7 @@ impl App {
     }
 
     fn dialog_open(&self) -> bool {
-        self.editor.is_some() || self.settings || self.delete.is_some() || self.active_tab().is_some_and(|t| {
+        self.editor.is_some() || self.settings || self.import.is_some() || self.delete.is_some() || self.active_tab().is_some_and(|t| {
             let s = t.session.shared.lock().unwrap();
             !s.asks.is_empty() || !s.replace.is_empty()
         })
@@ -167,7 +170,7 @@ impl App {
                 let edit = ui.add(egui::TextEdit::singleline(&mut self.quick).hint_text(hint).desired_width(w).margin(Margin::symmetric(12, 10)));
                 // Has to be read before the focus is taken back below.
                 let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-                if !enter && self.editor.is_none() && ctx.memory(|m| m.focused().is_none()) && !self.settings && self.delete.is_none() {
+                if !enter && self.editor.is_none() && ctx.memory(|m| m.focused().is_none()) && !self.settings && self.import.is_none() && self.delete.is_none() {
                     edit.request_focus();
                 }
                 let port_edit = ui.add(egui::TextEdit::singleline(&mut self.quick_port).hint_text("Port").desired_width(70.0).margin(Margin::symmetric(12, 10)));
@@ -299,7 +302,7 @@ impl App {
         }
         let before = self.store.settings.clone();
         let s = &mut self.store.settings;
-        let mut done = false;
+        let (mut done, mut import) = (false, false);
         let r = self.look.modal(ctx, "settings", "Settings", |ui| {
             egui::Grid::new("settings").num_columns(2).spacing([18.0, 10.0]).show(ui, |ui| {
                 ui.label("Terminal colors");
@@ -328,16 +331,74 @@ impl App {
             ui.checkbox(&mut s.server_load, "Show the load of the server below the terminal");
             ui.label(RichText::new("Scrollback changes apply to new connections.").color(MUTED).small());
             ui.add_space(12.0);
-            ui.horizontal(|ui| done = ui.add(primary("Done")).clicked());
+            ui.horizontal(|ui| {
+                done = ui.add(primary("Done")).clicked();
+                import = ui.add(secondary("Import from PuTTY or WinSCP…")).clicked();
+            });
         });
         if before.transparency != self.store.settings.transparency {
             self.look.set_transparent(self.store.settings.transparency > 0);
         }
-        if before != self.store.settings && !ctx.input(|i| i.pointer.any_down()) || done || r {
+        if before != self.store.settings && !ctx.input(|i| i.pointer.any_down()) || done || r || import {
             self.save();
         }
-        if done || r {
+        if done || r || import {
             self.settings = false;
+        }
+        if import {
+            let mut list: Vec<(Found, bool)> = vec![];
+            for f in import::find() {
+                let new = !self.store.connections.iter().chain(list.iter().map(|l| &l.0.saved)).any(|s| s.same_target(&f.saved));
+                list.push((f, new));
+            }
+            self.import = Some(list);
+        }
+    }
+
+    fn import_dialog(&mut self, ctx: &egui::Context) {
+        let Some(list) = &mut self.import else { return };
+        let (mut yes, mut no) = (false, false);
+        let r = self.look.modal(ctx, "import", "Import connections", |ui| {
+            ui.set_min_width(440.0);
+            if list.is_empty() {
+                ui.label("No SSH connections of PuTTY or WinSCP were found on this computer.");
+                ui.add_space(12.0);
+                no = ui.add(secondary("Close")).clicked();
+                return;
+            }
+            let count = list.iter().filter(|l| l.1).count();
+            let mut all = count == list.len();
+            if ui.checkbox(&mut all, "All").changed() {
+                list.iter_mut().for_each(|l| l.1 = all);
+            }
+            ui.separator();
+            let height = (ctx.content_rect().height() - 300.0).clamp(120.0, 420.0);
+            egui::ScrollArea::vertical().max_height(height).auto_shrink([false, true]).show(ui, |ui| {
+                for (f, on) in list.iter_mut() {
+                    let title: String = f.saved.title().chars().take(40).collect();
+                    let known = self.store.connections.iter().any(|s| s.same_target(&f.saved));
+                    ui.checkbox(on, title);
+                    let note = if known { "  ·  already here" } else { "" };
+                    let address: String = f.saved.address().chars().take(60).collect();
+                    ui.indent("address", |ui| ui.label(RichText::new(format!("{}  ·  {address}{note}", f.from)).color(MUTED).size(12.5)));
+                }
+            });
+            ui.add_space(6.0);
+            ui.label(RichText::new("Passwords are not imported. Add them with “Edit”.").color(MUTED));
+            ui.add_space(12.0);
+            ui.horizontal(|ui| {
+                yes = ui.add_enabled(count > 0, primary(&format!("Import {count}"))).clicked();
+                no = ui.add(secondary("Cancel")).clicked();
+            });
+        });
+        if yes {
+            let list = self.import.take().unwrap_or_default();
+            self.store.connections.extend(list.into_iter().filter(|l| l.1).map(|l| l.0.saved));
+            self.save();
+            // Shows the result.
+            self.active = None;
+        } else if no || r {
+            self.import = None;
         }
     }
 
@@ -565,6 +626,7 @@ impl eframe::App for App {
         self.editor_dialog(&ctx);
         self.delete_dialog(&ctx);
         self.settings_dialog(&ctx);
+        self.import_dialog(&ctx);
         self.question_dialog(&ctx);
         // A dialog or menu came or went: give or take the keyboard right away.
         if focused != (!self.dialog_open() && !egui::Popup::is_any_open(&ctx)) {

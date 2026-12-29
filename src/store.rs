@@ -38,6 +38,10 @@ impl Saved {
         if self.name.is_empty() { &self.host } else { &self.name }
     }
 
+    pub fn same_target(&self, o: &Self) -> bool {
+        (self.host.to_lowercase(), self.port, &self.user) == (o.host.to_lowercase(), o.port, &o.user)
+    }
+
     pub fn address(&self) -> String {
         let at = if self.user.is_empty() { "" } else { "@" };
         format!("{}{at}{}:{}", self.user, self.host, self.port)
