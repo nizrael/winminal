@@ -247,7 +247,9 @@ async fn upload(c: Arc<Connection>, list: Vec<PathBuf>, shared: Arc<Mutex<Shared
     let progress = Arc::new(Progress::default());
     shared.lock().unwrap().transfers.push((format!("Uploading to {dir}"), progress.clone()));
     wake();
+    let busy = progress.begin(&dir);
     let result = files::upload(&sftp, &list, &dir, &progress).await;
+    drop(busy);
     shared.lock().unwrap().transfers.retain(|t| !Arc::ptr_eq(&t.1, &progress));
     let _ = sftp.close().await;
     result.map_err(|e| if e.to_string() == "cancelled" { e } else { format!("{dir}: {e}").into() })?;

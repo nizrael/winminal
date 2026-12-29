@@ -80,8 +80,9 @@ mod win {
             let (rt, sftp, progress, wake) = (rt.clone(), o.sftp.clone(), o.progress.clone(), o.wake.clone());
             let source = FactorySource::new(move || {
                 let file = rt.block_on(sftp.open(e.path.as_str())).map_err(io::Error::other)?;
+                let busy = progress.begin(&e.path);
                 wake();
-                Ok(SourceReader::streaming(Reader { rt: rt.clone(), file, progress: progress.clone() }))
+                Ok(SourceReader::streaming(Reader { rt: rt.clone(), file, progress: progress.clone(), left: e.size, busy: Some(busy) }))
             });
             list.push(VirtualFile::new(&e.rel, Box::new(source))?.with_size(e.size));
         }
@@ -92,6 +93,9 @@ mod win {
         rt: Handle,
         file: russh_sftp::client::fs::File,
         progress: Arc<Progress>,
+        left: u64,
+        /// Given up with the last byte: Explorer may keep the file open for longer.
+        busy: Option<crate::files::Busy>,
     }
 
     impl io::Read for Reader {
@@ -102,6 +106,10 @@ mod win {
             }
             let n = self.rt.block_on(self.file.read(buf))?;
             self.progress.done.fetch_add(n as u64, Relaxed);
+            self.left = self.left.saturating_sub(n as u64);
+            if self.left == 0 || n == 0 && !buf.is_empty() {
+                self.busy = None;
+            }
             Ok(n)
         }
     }
@@ -120,6 +128,7 @@ pub async fn offer(o: Offer) -> Result<()> {
         }
         std::fs::create_dir_all(to.parent().unwrap())?;
         let mut f = std::fs::File::create(to)?;
+        let _busy = o.progress.begin(&e.path);
         (o.wake)();
         crate::files::download(&o.sftp, &e.path, &o.progress, |b| Ok(f.write_all(b)?)).await?;
     }

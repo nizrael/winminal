@@ -91,6 +91,8 @@ async fn folder_round_trip() {
         rels,
         [("папка", true), ("папка/sub", true), ("папка/sub/big.bin", false), ("папка/sub/empty", true), ("папка/zero", false)]
     );
+    // The sizes add up to what is really going to be copied.
+    assert_eq!(list.iter().map(|e| e.size).sum::<u64>(), 20_000_000);
     let mut got = vec![];
     let t = std::time::Instant::now();
     let sink = |b: &[u8]| { got.extend_from_slice(b); Ok(()) };

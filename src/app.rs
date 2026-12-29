@@ -444,10 +444,12 @@ impl App {
             let mut running = false;
             for (name, p) in s.transfers.iter().filter(|t| t.1.active()) {
                 running = true;
-                let (done, total) = (p.done.load(Relaxed), p.total.load(Relaxed));
+                // A file may have grown since it was copied to the clipboard.
+                let total = p.total.load(Relaxed);
+                let done = p.done.load(Relaxed).min(total);
                 ui.horizontal(|ui| {
                     ui.label(name);
-                    let bar = egui::ProgressBar::new(done as f32 / total as f32).desired_width(200.0);
+                    let bar = egui::ProgressBar::new(done as f32 / total.max(1) as f32).desired_width(200.0);
                     ui.add(bar.text(format!("{} of {}", size(done), size(total))));
                     if ui.button("Cancel").clicked() {
                         p.cancel.store(true, Relaxed);

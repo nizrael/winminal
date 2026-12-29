@@ -1,8 +1,11 @@
 //! Copying files and folders over SFTP.
 use crate::ssh::{Connection, Result};
 use russh_sftp::client::SftpSession;
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 #[derive(Default)]
@@ -10,12 +13,53 @@ pub struct Progress {
     pub done: AtomicU64,
     pub total: AtomicU64,
     pub cancel: AtomicBool,
+    work: Mutex<Work>,
+}
+
+#[derive(Default)]
+struct Work {
+    /// Files being copied right now, and when the last one ended.
+    open: usize,
+    ended: Option<Instant>,
+    /// Files copied since the count began.
+    seen: HashSet<String>,
+}
+
+/// Held while a file is being copied.
+pub struct Busy(Arc<Progress>);
+
+impl Drop for Busy {
+    fn drop(&mut self) {
+        let mut w = self.0.work.lock().unwrap();
+        w.open -= 1;
+        w.ended = Some(Instant::now());
+    }
 }
 
 impl Progress {
+    /// Explorer may skip files, stop halfway or paste again, and never tells.
+    /// So the bytes alone don't show whether a copy is still going on.
+    pub fn begin(self: &Arc<Self>, file: &str) -> Busy {
+        let mut w = self.work.lock().unwrap();
+        w.open += 1;
+        if !w.seen.insert(file.to_owned()) {
+            // The same file once more: this is another paste.
+            w.seen = HashSet::from([file.to_owned()]);
+            self.done.store(0, Relaxed);
+        }
+        Busy(self.clone())
+    }
+
     pub fn active(&self) -> bool {
-        let done = self.done.load(Relaxed);
-        done > 0 && done < self.total.load(Relaxed) && !self.cancel.load(Relaxed)
+        self.active_at(Instant::now())
+    }
+
+    fn active_at(&self, now: Instant) -> bool {
+        let w = self.work.lock().unwrap();
+        // There is a short pause before the next file of a folder.
+        let pause = self.done.load(Relaxed) < self.total.load(Relaxed)
+            && w.ended.is_some_and(|t| now.saturating_duration_since(t) < Duration::from_secs(2));
+        (w.open > 0 || pause) && !self.cancel.load(Relaxed)
     }
 }
 
@@ -25,6 +69,7 @@ pub struct RemoteEntry {
     /// Path inside the pasted selection, `/`-separated and safe on Windows.
     pub rel: String,
     pub is_dir: bool,
+    /// In bytes; 0 for folders.
     pub size: u64,
     pub mtime: Option<u32>,
 }
@@ -91,7 +136,7 @@ pub async fn walk(s: &SftpSession, path: &str) -> Result<Vec<RemoteEntry>> {
     let mut out = vec![RemoteEntry {
         rel: safe_name(name),
         is_dir: meta.file_type().is_dir(),
-        size: meta.len(),
+        size: if meta.file_type().is_dir() { 0 } else { meta.len() },
         mtime: meta.mtime,
         path: top,
     }];
@@ -99,7 +144,7 @@ pub async fn walk(s: &SftpSession, path: &str) -> Result<Vec<RemoteEntry>> {
     while i < out.len() {
         if out[i].is_dir {
             let (dir, rel) = (out[i].path.clone(), out[i].rel.clone());
-            let mut used = std::collections::HashSet::new();
+            let mut used = HashSet::new();
             for e in s.read_dir(dir.as_str()).await? {
                 let name = e.file_name();
                 let path = join(&dir, &name);
@@ -120,7 +165,7 @@ pub async fn walk(s: &SftpSession, path: &str) -> Result<Vec<RemoteEntry>> {
                 while !used.insert(safe.to_lowercase()) {
                     safe.insert(0, '_');
                 }
-                out.push(RemoteEntry { rel: join(&rel, &safe), path, is_dir, size: meta.len(), mtime: meta.mtime });
+                out.push(RemoteEntry { rel: join(&rel, &safe), path, is_dir, size: if is_dir { 0 } else { meta.len() }, mtime: meta.mtime });
             }
         }
         i += 1;
@@ -244,6 +289,29 @@ pub async fn download(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn progress_ends_with_the_copy() {
+        let p = Arc::new(Progress::default());
+        p.total.store(100, Relaxed);
+        let later = || Instant::now() + Duration::from_secs(3);
+        assert!(!p.active());
+        let a = p.begin("a");
+        p.done.fetch_add(40, Relaxed);
+        assert!(p.active_at(later()));
+        drop(a);
+        // The next file may follow, but "b" was skipped in Explorer.
+        assert!(p.active() && !p.active_at(later()));
+        // Pasted again, now completely: counts from zero and ends at once.
+        let a = p.begin("a");
+        assert_eq!(p.done.load(Relaxed), 0);
+        p.done.fetch_add(40, Relaxed);
+        let b = p.begin("b");
+        p.done.fetch_add(60, Relaxed);
+        assert!(p.active());
+        drop((a, b));
+        assert!(!p.active());
+    }
 
     #[test]
     fn resolves_selection() {
