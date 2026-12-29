@@ -1,3 +1,5 @@
+<img src="assets/icon.png" width="96" alt="">
+
 # Winminal
 
 A light SSH client for Windows in pure Rust. The main idea: files and folders

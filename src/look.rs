@@ -515,28 +515,6 @@ fn style(ctx: &egui::Context) {
     });
 }
 
-/// The program icon, a glass tile with a prompt, `n` pixels wide.
-pub fn icon(n: usize) -> egui::IconData {
-    // Drawn in units of 1/64 of the width.
-    let unit = 64.0 / n as f32;
-    // Distance to a line from a to b.
-    let line = |p: Pos2, a: Pos2, b: Pos2| {
-        let t = ((p - a).dot(b - a) / (b - a).length_sq()).clamp(0.0, 1.0);
-        p.distance(a + (b - a) * t)
-    };
-    let rgba = (0..n * n).flat_map(|i| {
-        let p = pos2((i % n) as f32 + 0.5, (i / n) as f32 + 0.5) * unit;
-        let q = (p - pos2(32.0, 32.0)).abs() - vec2(16.0, 16.0);
-        let tile = ((15.5 - q.max(vec2(0.0, 0.0)).length()) / unit + 0.5).clamp(0.0, 1.0);
-        let prompt = line(p, pos2(18.0, 20.0), pos2(30.0, 32.0)).min(line(p, pos2(30.0, 32.0), pos2(18.0, 44.0))).min(line(p, pos2(34.0, 45.0), pos2(47.0, 45.0)));
-        let ink = ((3.2 - prompt) / unit + 0.5).clamp(0.0, 1.0);
-        let k = (p.x + p.y) / 128.0;
-        let c = Color32::from_rgb(0x5b, 0x6c, 0xf0).lerp_to_gamma(Color32::from_rgb(0x1f, 0xa3, 0xb8), k).lerp_to_gamma(Color32::WHITE, ink);
-        [c.r(), c.g(), c.b(), (tile * 255.0) as u8]
-    });
-    egui::IconData { rgba: rgba.collect(), width: n as u32, height: n as u32 }
-}
-
 /// Gives memory that was needed only for a while back to Windows. What is
 /// still in use comes back by itself on the next access.
 pub fn release_memory() {

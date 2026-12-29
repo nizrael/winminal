@@ -26,7 +26,8 @@ Every step ends with tests and its own commit.
 - [x] On Windows: Firefox from a server in the built-in X server
 - [x] On Windows: speed of X11 windows with compression
 - [x] On Windows: minimizing to the right screen
-- [ ] No blinking of the taskbar button after moving to another screen
+- [x] No blinking of the taskbar button after moving to another screen
+- [ ] On Windows: the new icon
 - [ ] Fix what is found
 
 ## Stage 3. Port forwarding

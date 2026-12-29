@@ -15,7 +15,8 @@
 use std::cell::Cell;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::*;
-use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
+use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 #[derive(Clone, Copy)]
@@ -55,6 +56,7 @@ pub fn follow_windows(window: HWND) {
         let winit: WNDPROC = std::mem::transmute(GetWindowLongPtrW(window, GWLP_WNDPROC));
         update(|s| (s.winit, s.dpi, s.screen) = (winit, GetDpiForWindow(window), screen_of(window)));
         SetWindowLongPtrW(window, GWLP_WNDPROC, procedure as *const () as isize);
+        set_icons(window, GetDpiForWindow(window));
     }
 }
 
@@ -135,6 +137,7 @@ unsafe fn change(window: HWND, dpi: u32, rect: RECT, place: bool) -> LRESULT {
     let both = (dpi | dpi << 16) as WPARAM;
     let r = unsafe { CallWindowProcW(before.winit, window, WM_DPICHANGED, both, &raw const rect as LPARAM) };
     update(|s| s.target = before.target);
+    set_icons(window, dpi);
     r
 }
 
@@ -197,6 +200,23 @@ fn log(window: HWND, msg: u32, w: WPARAM, l: LPARAM) {
         );
         let file = std::fs::OpenOptions::new().create(true).append(true).open(crate::store::dir().join("window.log"));
         let _ = file.and_then(|mut f| f.write_all(line.as_bytes()));
+    }
+}
+
+/// Takes the icons from the .exe in the exact size for the screen.
+fn set_icons(window: HWND, dpi: u32) {
+    for (kind, metric) in [(ICON_SMALL, SM_CXSMICON), (ICON_BIG, SM_CXICON)] {
+        unsafe {
+            let n = GetSystemMetricsForDpi(metric, dpi);
+            // The number is from build.rs.
+            let icon = LoadImageW(GetModuleHandleW(std::ptr::null()), 1 as _, IMAGE_ICON, n, n, 0);
+            if !icon.is_null() {
+                let old = SendMessageW(window, WM_SETICON, kind as WPARAM, icon as LPARAM);
+                if old != 0 {
+                    DestroyIcon(old as _);
+                }
+            }
+        }
     }
 }
 
