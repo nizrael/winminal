@@ -1,102 +1,108 @@
 # Winminal
 
-*A light SSH client for Windows in pure Rust. Copy files and folders between
-Explorer and a server with the ordinary clipboard, right from the terminal.
-[Download](https://github.com/nizrael/winminal/releases/latest)*
+A light SSH client for Windows in pure Rust. The main idea: files and folders
+are copied between Explorer and a server with the ordinary clipboard, right
+from the terminal, without a separate file panel.
+
+[Download the latest version](https://github.com/nizrael/winminal/releases/latest)
 
 ![Winminal](docs/terminal.png)
 
-Лёгкий SSH-клиент для Windows на чистом Rust. Главная идея: файлы и папки
-копируются между Проводником и сервером через обычный буфер обмена, прямо из
-терминала, без отдельной файловой панели.
+## Installation
 
-Интерфейс программы на английском языке.
+Download `winminal.exe` from
+[Releases](https://github.com/nizrael/winminal/releases/latest) and run it,
+there is nothing to install. The program isn't signed with a Windows
+certificate, so SmartScreen may warn at the first start: "More info" → "Run anyway".
 
-## Установка
+The program tells you about new versions (the check can be turned off) and
+installs them only when you ask. The digital signature of every update is checked.
 
-Скачай `winminal.exe` со страницы
-[Releases](https://github.com/nizrael/winminal/releases/latest) и запусти,
-установка не нужна. Программа не подписана сертификатом Windows, поэтому при
-первом запуске SmartScreen может предупредить: «Подробнее» → «Выполнить в любом случае».
+## Features
 
-О новых версиях программа сообщает сама (проверку можно отключить) и ставит их
-только по кнопке. Каждое обновление проверяется по цифровой подписи.
+- Sessions as icons on the left, a translucent interface with blur under dialogs.
+- The desktop shows through the window, blurred on Windows 11. The strength is adjustable and can be zero.
+- Saved connections, search, quick connect: host and port first, then user and password.
+- Import of connections from PuTTY and WinSCP (without passwords): Settings → Import.
+- Login by password, key (OpenSSH, `.ppk`), OpenSSH certificate, SSH agent
+  (OpenSSH, Pageant) and keyboard-interactive.
+- The server's key is checked, with a warning if it has changed.
+- Passwords are encrypted by Windows (DPAPI) for the current user.
+- Windows of Linux programs open on your computer (X11). The X server is built in and runs only when needed.
+- Compressed traffic, on by default for connections that show windows of Linux programs.
+- A strip below the terminal: CPU, GPU, memory and disks of the server (Linux), details on hover.
+  NVIDIA, AMD and Intel cards are shown if the server reports their load. Only the open session is polled.
+- The window is redrawn only when something changes, so an idle program doesn't use the CPU.
 
-## Возможности
+What isn't done or checked yet is listed in [PLAN.md](PLAN.md).
 
-- Сессии иконками слева, полупрозрачный интерфейс с размытием под диалогами.
-- Сквозь окно виден рабочий стол, размытый в Windows 11. Сила настраивается, можно выключить.
-- Сохранённые подключения, поиск, быстрый вход: хост и порт, затем логин и пароль.
-- Импорт подключений из PuTTY и WinSCP (без паролей): Settings → Import.
-- Вход по паролю, ключу (OpenSSH, `.ppk`), сертификату OpenSSH, через SSH-агент
-  (OpenSSH, Pageant) и keyboard-interactive.
-- Проверка ключа сервера; о смене ключа программа предупреждает.
-- Пароли шифруются средствами Windows (DPAPI) для текущего пользователя.
-- Окна Linux-программ открываются на компьютере (X11), X-сервер уже встроен. Он запускается, только когда нужен.
-- Полоса под терминалом: процессор, видеокарта, память и диски сервера (Linux), подробности по наведению.
-  Видна загрузка карт NVIDIA, AMD и Intel, если сервер её сообщает. Опрашивается только открытая сессия.
-- Окно перерисовывается только при изменениях, в простое процессор не занят.
+## Keys and mouse
 
-Что ещё не сделано и не проверено, написано в [PLAN.md](PLAN.md).
-
-## Клавиши и мышь
-
-| Действие | Как |
+| Action | How |
 |---|---|
-| Вставить файлы в текущую папку сервера | `Ctrl+Shift+V` или меню |
-| Вставить текст | `Ctrl+Shift+V`, правая кнопка |
-| Скопировать выделенное имя или путь как файл | `Ctrl+Shift+C` |
-| Скопировать текст | выделить мышью или `Ctrl+Insert` |
-| Меню | `Shift` + правая кнопка; просто правая, если в буфере файлы |
-| Закрыть сессию | крестик на иконке или средняя кнопка |
-| Прокрутка истории | колесо, `Shift+PageUp` / `Shift+PageDown` |
+| Paste files into the current folder of the server | `Ctrl+Shift+V` or the menu |
+| Paste text | `Ctrl+Shift+V`, right click |
+| Copy the selected name or path as a file | `Ctrl+Shift+C` |
+| Copy text | select with the mouse, or `Ctrl+Insert` |
+| Menu | `Shift` + right click; just right click if the clipboard holds files |
+| Close a session | the cross on its icon, or middle click |
+| Scroll the history | wheel, `Shift+PageUp` / `Shift+PageDown` |
 
-Файл с сервера скачивается в момент вставки в Проводнике.
+A file from the server is downloaded at the moment you paste it in Explorer.
 
-## Где лежат данные
+## Firefox from Ubuntu
 
-`%APPDATA%\Winminal`: `winminal.json` (подключения и настройки) и `known_hosts`.
+Firefox installed as a snap doesn't find the X11 key by itself and says
+`cannot open display`. Add this to `~/.bashrc` on the server:
 
-## Сборка и тесты
+```
+[ -n "$SSH_CONNECTION" ] && [ -n "$DISPLAY" ] && export DISABLE_WAYLAND=1 XAUTHORITY="${XAUTHORITY:-$HOME/.Xauthority}"
+```
 
-Сборка идёт на Linux. Нужны Rust с целью `x86_64-pc-windows-gnullvm` и
-[llvm-mingw](https://github.com/mstorsjo/llvm-mingw), распакованный в `~/.local/opt`.
+## Where the data is
+
+`%APPDATA%\Winminal`: `winminal.json` (connections and settings) and `known_hosts`.
+
+## Building and testing
+
+The program is built on Linux. You need Rust with the `x86_64-pc-windows-gnullvm`
+target and [llvm-mingw](https://github.com/mstorsjo/llvm-mingw) unpacked in `~/.local/opt`.
 
 ```
 scripts/build-windows.sh            # dist/winminal.exe
-scripts/test.sh                     # все тесты, нужен Docker
-scripts/test.sh --screen /tmp/shots # ещё и снимки окна
+scripts/test.sh                     # all tests, needs Docker
+scripts/test.sh --screen /tmp/shots # also takes screenshots of the window
 ```
 
-## Устройство кода
+## Code
 
-| Файл | Что делает |
+| File | What it does |
 |---|---|
-| `src/ssh.rs` | подключение, вход, X11, текущая папка на сервере |
-| `src/files.rs` | передача файлов и папок по SFTP |
-| `src/clip.rs` | буфер обмена, файлы для Проводника |
-| `src/session.rs` | фоновая работа одной вкладки |
-| `src/view.rs` | отрисовка терминала, клавиши и мышь |
-| `src/app.rs` | окно, список сессий, диалоги, настройки |
-| `src/look.rs` | внешний вид: цвета, стекло, иконки, кнопки |
-| `src/stats.rs` | загрузка сервера: опрос и разбор |
-| `src/load.rs` | полоса с загрузкой сервера |
-| `src/xserver.rs` | запуск встроенного X-сервера |
-| `src/dpi.rs` | переход окна между экранами с разным масштабом |
-| `src/import.rs` | чтение подключений PuTTY и WinSCP |
-| `src/update.rs` | проверка и установка новых версий |
-| `src/store.rs` | хранение подключений и паролей |
+| `src/ssh.rs` | connection, login, X11, current folder on the server |
+| `src/files.rs` | transfer of files and folders over SFTP |
+| `src/clip.rs` | clipboard, files for Explorer |
+| `src/session.rs` | background work of one session |
+| `src/view.rs` | drawing the terminal, keys and mouse |
+| `src/app.rs` | window, list of sessions, dialogs, settings |
+| `src/look.rs` | looks: colors, glass, icons, buttons |
+| `src/stats.rs` | load of the server: polling and parsing |
+| `src/load.rs` | the strip with the load of the server |
+| `src/xserver.rs` | starting the built-in X server |
+| `src/dpi.rs` | moving the window between screens with different scaling |
+| `src/import.rs` | reading connections of PuTTY and WinSCP |
+| `src/update.rs` | checking for and installing new versions |
+| `src/store.rs` | storing connections and passwords |
 
-## Выпуск версии
+## Releasing
 
-Поднять `version` в `Cargo.toml`, сделать коммит и запустить
-`scripts/release.sh <файл с описанием>`. Нужны вход в `gh` и ключ подписи
-(`~/.config/winminal-release/key.pem`), в репозитории его нет.
+Raise `version` in `Cargo.toml`, commit, and run
+`scripts/release.sh <file with release notes>`. It needs a logged-in `gh` and the
+signing key (`~/.config/winminal-release/key.pem`), which is not in the repository.
 
-## Лицензия
+## License
 
 [MIT](LICENSE)
 
-Внутри `.exe` лежит отдельная программа, X-сервер
-[VcXsrv](https://github.com/marchaesen/vcxsrv) под лицензией GPL-3.0, см.
+The `.exe` contains a separate program, the X server
+[VcXsrv](https://github.com/marchaesen/vcxsrv), under GPL-3.0, see
 [third_party/xserver](third_party/xserver/README.md).

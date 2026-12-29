@@ -1,57 +1,59 @@
-# План
+# Plan
 
-Каждый шаг заканчивается тестами и отдельным коммитом.
+Every step ends with tests and its own commit.
 
-## Этап 1. Основа — сделано
+## Stage 1. Foundation — done
 
-- [x] Ядро SSH, вкладки, терминал, сохранённые подключения, настройки
-- [x] Копирование файлов и папок через буфер обмена в обе стороны
-- [x] Проброс X11
-- [x] Сборка `.exe` на Linux, тесты на живом SSH-сервере
+- [x] SSH core, sessions, terminal, saved connections, settings
+- [x] Copying files and folders both ways with the clipboard
+- [x] X11 forwarding
+- [x] Building the `.exe` on Linux, tests against a live SSH server
 
-## Этап 2. Проверка первой сборки
+## Stage 2. Checking the first build
 
-- [x] На Windows: копирование файлов и папок в обе стороны
-- [x] На Windows: расход памяти — 85 МБ с двумя сессиями
-- [x] На Windows: сохранение пароля
-- [ ] На Windows: OpenSSH-агент и Pageant
-- [x] На Windows: перетаскивание между экранами с разным масштабом
-- [x] На Windows: в простое видеокарта не занята
-- [x] Загрузка сервера под терминалом
-- [ ] На Windows: прозрачность окна (сделано, ждёт проверки)
-- [x] Меньше памяти: свой значок, возврат памяти после запуска и при сворачивании
-- [x] Автотесты входа по ключу, `.ppk` и сертификату
-- [x] Новый интерфейс: стекло, сессии иконками слева
-- [x] Встроенный X-сервер
-- [ ] На Windows: сворачивание на свой монитор (исправлено, ждёт проверки)
-- [ ] Исправить найденное
+- [x] On Windows: copying files and folders both ways
+- [x] On Windows: memory use, 85 MB with two sessions
+- [x] On Windows: saving the password
+- [ ] On Windows: OpenSSH agent and Pageant
+- [x] On Windows: dragging between screens with different scaling
+- [x] On Windows: no GPU load when idle
+- [x] Load of the server below the terminal
+- [x] On Windows: transparency of the window
+- [x] Less memory: own icon, memory returned after the start and when minimized
+- [x] Automatic tests of login by key, `.ppk` and certificate
+- [x] New interface: glass, sessions as icons on the left
+- [x] Built-in X server
+- [x] On Windows: Firefox from a server in the built-in X server
+- [ ] On Windows: speed of X11 windows with compression (done, waiting for a check)
+- [ ] On Windows: minimizing to the right screen (fixed, waiting for a check)
+- [ ] Fix what is found
 
-## Этап 3. Проброс портов
+## Stage 3. Port forwarding
 
-- [ ] Локальный (`-L`), удалённый (`-R`), динамический SOCKS (`-D`)
-- [ ] Настройка в карточке подключения, видимое состояние
+- [ ] Local (`-L`), remote (`-R`), dynamic SOCKS (`-D`)
+- [ ] Settings in the connection editor, visible state
 
-## Этап 4. Подключение через посредников
+## Stage 4. Connecting through others
 
-- [ ] Промежуточный сервер (ProxyJump)
-- [ ] Прокси SOCKS5 и HTTP
-- [ ] Проброс SSH-агента
+- [ ] Jump host (ProxyJump)
+- [ ] SOCKS5 and HTTP proxies
+- [ ] SSH agent forwarding
 
-## Этап 5. Удобство
+## Stage 5. Convenience
 
-- [ ] Поиск по истории терминала
-- [ ] Выбор шрифта и свои цвета
-- [ ] Кнопка выбора файла ключа
-- [x] Импорт подключений из PuTTY и WinSCP
-- [ ] Журнал сессии в файл
-- [ ] Вставка файлов внутри `sudo`, пустые папки при скачивании
+- [ ] Search in the terminal history
+- [ ] Choice of font and own colors
+- [ ] Button for choosing the key file
+- [x] Import of connections from PuTTY and WinSCP
+- [ ] Session log to a file
+- [ ] Pasting files inside `sudo`, empty folders when downloading
 
-## Этап 6. Выпуск
+## Stage 6. Release
 
-- [x] Публикация на GitHub, проверка и установка обновлений
-- [x] Значок и сведения о версии в `.exe`
-- [ ] Установщик, по желанию подпись
+- [x] Publishing on GitHub, checking for and installing updates
+- [x] Icon and version details in the `.exe`
+- [ ] Installer, perhaps signing
 
-## Под вопросом
+## Undecided
 
-Telnet, Serial (COM-порт), Rlogin: делать, только если действительно нужны.
+Telnet, serial (COM port), Rlogin: only if really needed.
