@@ -24,8 +24,9 @@ Every step ends with tests and its own commit.
 - [x] New interface: glass, sessions as icons on the left
 - [x] Built-in X server
 - [x] On Windows: Firefox from a server in the built-in X server
-- [ ] On Windows: speed of X11 windows with compression (done, waiting for a check)
-- [ ] On Windows: minimizing to the right screen (fixed, waiting for a check)
+- [x] On Windows: speed of X11 windows with compression
+- [x] On Windows: minimizing to the right screen
+- [ ] No blinking of the taskbar button after moving to another screen
 - [ ] Fix what is found
 
 ## Stage 3. Port forwarding
