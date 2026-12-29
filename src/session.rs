@@ -1,6 +1,7 @@
 //! One tab: the terminal state and the background task that feeds it.
 use crate::files::{self, Progress};
 use crate::ssh::{Ask, Connection, Profile, Result};
+use crate::stats::{self, Stats};
 use crate::{clip, view};
 use alacritty_terminal::event::{Event, EventListener, WindowSize};
 use alacritty_terminal::sync::FairMutex;
@@ -12,7 +13,7 @@ use std::path::PathBuf;
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 
 pub enum Cmd {
     Input(Vec<u8>),
@@ -35,6 +36,13 @@ pub struct Replace {
     pub reply: oneshot::Sender<bool>,
 }
 
+pub enum Load {
+    Waiting,
+    Known(Box<Stats>),
+    /// The server can't tell.
+    Unknown,
+}
+
 pub struct Shared {
     pub status: Status,
     pub title: String,
@@ -43,6 +51,7 @@ pub struct Shared {
     pub transfers: Vec<(String, Arc<Progress>)>,
     /// Last message and whether it is an error.
     pub notice: Option<(String, bool)>,
+    pub load: Load,
 }
 
 type Wake = Arc<dyn Fn() + Send + Sync>;
@@ -74,6 +83,7 @@ pub struct Session {
     pub shared: Arc<Mutex<Shared>>,
     pub size: Arc<Mutex<WindowSize>>,
     tx: mpsc::UnboundedSender<Cmd>,
+    watched: watch::Sender<bool>,
 }
 
 impl Session {
@@ -86,13 +96,15 @@ impl Session {
             replace: VecDeque::new(),
             transfers: vec![],
             notice: None,
+            load: Load::Waiting,
         }));
         let size = Arc::new(Mutex::new(WindowSize { num_lines: 24, num_cols: 80, cell_width: 8, cell_height: 16 }));
         let proxy = Proxy { tx: tx.clone(), shared: shared.clone(), size: size.clone(), theme };
         // A server must not be able to change the clipboard on its own.
         let config = Config { scrolling_history: scrollback, osc52: Osc52::Disabled, ..Default::default() };
         let term = Arc::new(FairMutex::new(Term::new(config, &TermSize::new(80, 24), proxy)));
-        let task = Task { profile, term: term.clone(), shared: shared.clone(), size: size.clone(), wake: wake.clone() };
+        let (watched, watch_rx) = watch::channel(false);
+        let task = Task { watched: watch_rx, profile, term: term.clone(), shared: shared.clone(), size: size.clone(), wake: wake.clone() };
         rt.spawn(async move {
             let shared = task.shared.clone();
             let why = match task.run(rx).await {
@@ -102,7 +114,12 @@ impl Session {
             shared.lock().unwrap().status = Status::Closed(why);
             wake();
         });
-        Self { term, shared, size, tx }
+        Self { term, shared, size, tx, watched }
+    }
+
+    /// Whether anyone is looking at the load of the server.
+    pub fn watch(&self, on: bool) {
+        self.watched.send_if_modified(|w| std::mem::replace(w, on) != on);
     }
 
     pub fn send(&self, cmd: Cmd) {
@@ -111,6 +128,7 @@ impl Session {
 }
 
 struct Task {
+    watched: watch::Receiver<bool>,
     profile: Profile,
     term: Arc<FairMutex<Term<Proxy>>>,
     shared: Arc<Mutex<Shared>>,
@@ -134,6 +152,19 @@ impl Task {
         let (mut out, input) = conn.shell(num_cols.into(), num_lines.into()).await?;
         self.shared.lock().unwrap().status = Status::Open;
         (self.wake)();
+        // Dropped, and so stopped, together with this function.
+        let mut monitor = tokio::task::JoinSet::new();
+        monitor.spawn({
+            let (conn, watched, shared, wake) = (conn.clone(), self.watched.clone(), self.shared.clone(), self.wake.clone());
+            async move {
+                let set = |load| {
+                    shared.lock().unwrap().load = load;
+                    wake();
+                };
+                let _ = stats::monitor(&conn, watched, |s| set(Load::Known(Box::new(s)))).await;
+                set(Load::Unknown);
+            }
+        });
         let mut parser = Processor::<StdSyncHandler>::new();
         loop {
             tokio::select! {

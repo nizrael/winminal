@@ -338,7 +338,7 @@ fn marker(p: &egui::Painter, row: Rect) {
 }
 
 /// A tooltip to the right, so that it doesn't cover the icons below.
-fn beside(resp: &egui::Response, content: impl FnOnce(&mut egui::Ui)) {
+pub fn beside(resp: &egui::Response, content: impl FnOnce(&mut egui::Ui)) {
     let mut tip = egui::Tooltip::for_enabled(resp);
     tip.popup = tip.popup.align(egui::RectAlign::RIGHT);
     tip.gap(8.0).show(content);
@@ -453,6 +453,7 @@ fn style(ctx: &egui::Context) {
         s.spacing.item_spacing = vec2(8.0, 6.0);
         s.spacing.menu_margin = Margin::same(8);
         s.animation_time = 0.0;
+        s.interaction.tooltip_delay = 0.25;
         for (_, f) in s.text_styles.iter_mut() {
             if f.size == 12.5 || f.size == 13.0 {
                 f.size = 14.0;
@@ -483,6 +484,37 @@ fn style(ctx: &egui::Context) {
             w.expansion = 0.0;
         }
     });
+}
+
+/// The window icon: a glass tile with a prompt.
+pub fn icon() -> egui::IconData {
+    const N: usize = 64;
+    // Distance to a line from a to b.
+    let line = |p: Pos2, a: Pos2, b: Pos2| {
+        let t = ((p - a).dot(b - a) / (b - a).length_sq()).clamp(0.0, 1.0);
+        p.distance(a + (b - a) * t)
+    };
+    let rgba = (0..N * N).flat_map(|i| {
+        let p = pos2((i % N) as f32 + 0.5, (i / N) as f32 + 0.5);
+        let q = (p - pos2(32.0, 32.0)).abs() - vec2(16.0, 16.0);
+        let tile = (15.0 - q.max(vec2(0.0, 0.0)).length()).clamp(0.0, 1.0);
+        let prompt = line(p, pos2(18.0, 20.0), pos2(30.0, 32.0)).min(line(p, pos2(30.0, 32.0), pos2(18.0, 44.0))).min(line(p, pos2(34.0, 45.0), pos2(47.0, 45.0)));
+        let ink = (3.7 - prompt).clamp(0.0, 1.0);
+        let k = (p.x + p.y) / 128.0;
+        let c = Color32::from_rgb(0x5b, 0x6c, 0xf0).lerp_to_gamma(Color32::from_rgb(0x1f, 0xa3, 0xb8), k).lerp_to_gamma(Color32::WHITE, ink);
+        [c.r(), c.g(), c.b(), (tile * 255.0) as u8]
+    });
+    egui::IconData { rgba: rgba.collect(), width: N as u32, height: N as u32 }
+}
+
+/// Gives memory that was needed only for a while back to Windows. What is
+/// still in use comes back by itself on the next access.
+pub fn release_memory() {
+    #[cfg(windows)]
+    unsafe {
+        use windows_sys::Win32::System::Threading::{GetCurrentProcess, SetProcessWorkingSetSize};
+        SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
+    }
 }
 
 /// Sets up the native window. Colors the title bar like the content;

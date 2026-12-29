@@ -1,6 +1,7 @@
 //! The window: session icons, the list of connections, dialogs and settings.
+use crate::load;
 use crate::look::{self, BUSY, Card, Clicked, DANGER, Icon, Look, MUTED, OK, SessionIcon, primary, secondary};
-use crate::session::{Session, Status};
+use crate::session::{Load, Session, Status};
 use crate::ssh::{Ask, Profile};
 use crate::store::{self, Saved, Store};
 use crate::view::{self, ViewState};
@@ -40,6 +41,7 @@ pub struct App {
     settings: bool,
     answers: Vec<String>,
     error: Option<String>,
+    hidden: bool,
 }
 
 impl App {
@@ -52,7 +54,7 @@ impl App {
         Self {
             look: Look::new(cc),
             rt, store, broken: error.is_some(), tabs: vec![], active: None, next_id: 0, quick: String::new(), quick_port: "22".into(),
-            editor: None, delete: None, settings: false, answers: vec![], error,
+            editor: None, delete: None, settings: false, answers: vec![], error, hidden: false,
         }
     }
 
@@ -317,6 +319,7 @@ impl App {
             ui.add_space(6.0);
             ui.checkbox(&mut s.copy_on_select, "Copy text as soon as it is selected");
             ui.checkbox(&mut s.right_click_paste, "Right click pastes text; Shift + right click opens the menu");
+            ui.checkbox(&mut s.server_load, "Show the load of the server below the terminal");
             ui.label(RichText::new("Scrollback changes apply to new connections.").color(MUTED).small());
             ui.add_space(12.0);
             ui.horizontal(|ui| done = ui.add(primary("Done")).clicked());
@@ -499,12 +502,35 @@ impl eframe::App for App {
         self.look.destroy(gl);
     }
 
+    /// Also runs while the window is minimized, unlike `ui`.
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        let hidden = ctx.input(|i| i.viewport().minimized == Some(true));
+        for t in &self.tabs {
+            t.session.watch(self.store.settings.server_load && !hidden && self.active == Some(t.id));
+        }
+        if hidden && !self.hidden {
+            look::release_memory();
+        }
+        self.hidden = hidden;
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.look.paint_backdrop(ui);
         let gap = look::GAP;
         let bar = look::glass().inner_margin(Margin::symmetric(0, 8)).outer_margin(Margin { right: 0, ..Margin::same(gap) });
         egui::Panel::left("sessions").frame(bar).exact_size(78.0).resizable(false).show_separator_line(false).show(ui, |ui| self.side_bar(ui));
+        if self.store.settings.server_load && let Some(t) = self.active_tab() {
+            let s = t.session.shared.lock().unwrap();
+            let stats = match &s.load {
+                Load::Known(stats) => Some(&**stats),
+                _ => None,
+            };
+            if !matches!(s.load, Load::Unknown) && !matches!(s.status, Status::Closed(_)) {
+                let f = look::glass().inner_margin(Margin::symmetric(14, 0)).outer_margin(Margin { top: 0, ..Margin::same(gap) });
+                egui::Panel::bottom("load").frame(f).exact_size(32.0).resizable(false).show_separator_line(false).show(ui, |ui| load::bar(ui, stats));
+            }
+        }
         if self.has_status() {
             let f = look::glass().inner_margin(Margin::symmetric(14, 8)).outer_margin(Margin { top: 0, ..Margin::same(gap) });
             egui::Panel::bottom("status").frame(f).show_separator_line(false).show(ui, |ui| self.status_bar(ui));

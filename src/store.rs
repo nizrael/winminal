@@ -66,11 +66,12 @@ pub struct Settings {
     pub copy_on_select: bool,
     pub right_click_paste: bool,
     pub x11_display: u16,
+    pub server_load: bool,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { font_size: 14.0, theme: 0, scrollback: 5000, copy_on_select: true, right_click_paste: true, x11_display: 0 }
+        Self { font_size: 14.0, theme: 0, scrollback: 5000, copy_on_select: true, right_click_paste: true, x11_display: 0, server_load: true }
     }
 }
 

@@ -3,8 +3,10 @@ pub mod clip;
 #[cfg(windows)]
 pub mod dpi;
 pub mod files;
+pub mod load;
 pub mod look;
 pub mod session;
 pub mod ssh;
+pub mod stats;
 pub mod store;
 pub mod view;

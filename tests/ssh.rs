@@ -183,3 +183,18 @@ async fn asks_for_user_and_password_after_connecting() {
     let c = Connection::open(&p, ask).await.unwrap();
     assert_eq!(c.exec("whoami").await.unwrap(), "test\n");
 }
+
+#[tokio::test]
+async fn reports_server_load_only_while_watched() {
+    let c = Connection::open(&profile("load"), accept()).await.unwrap();
+    let (watch, watched) = tokio::sync::watch::channel(false);
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    tokio::spawn(async move { winminal::stats::monitor(&c, watched, |s| drop(tx.send(s))).await.map_err(|e| e.to_string()) });
+    assert!(tokio::time::timeout(Duration::from_millis(500), rx.recv()).await.is_err());
+    watch.send(true).unwrap();
+    let first = rx.recv().await.unwrap();
+    assert!(first.total > 0 && first.available > 0 && first.cpu.is_empty());
+    assert!(first.disks.iter().any(|d| d.mount == "/"), "{:?}", first.disks);
+    let second = rx.recv().await.unwrap();
+    assert!(second.cpu.len() > 1 && second.uptime > first.uptime && !second.disks.is_empty());
+}
