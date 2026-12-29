@@ -5,8 +5,8 @@ use russh::{compression, Channel, ChannelMsg, ChannelReadHalf, ChannelWriteHalf}
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::sync::oneshot;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::sync::{oneshot, watch};
 
 pub type Error = Box<dyn std::error::Error + Send + Sync>;
 pub type Result<T> = std::result::Result<T, Error>;
@@ -54,6 +54,8 @@ pub struct Handler {
     known_hosts: PathBuf,
     ask: Asker,
     x11: Option<(Screen, [u8; 16])>,
+    /// Turns false when windows of the server must close.
+    windows: watch::Receiver<bool>,
 }
 
 impl client::Handler for Handler {
@@ -96,11 +98,18 @@ impl client::Handler for Handler {
         _session: &mut client::Session,
     ) -> Result<()> {
         // Without forwarding requested, dropping `reply` rejects the channel.
-        if let Some((screen, cookie)) = self.x11 {
+        if let Some((screen, cookie)) = self.x11.filter(|_| *self.windows.borrow()) {
             reply.accept().await;
-            let ask = self.ask.clone();
+            let (ask, mut windows) = (self.ask.clone(), self.windows.clone());
             tokio::spawn(async move {
-                let _ = relay_x11(channel, screen, cookie, ask).await;
+                let (mut from, to) = channel.split();
+                let remote = tokio::io::join(from.make_reader(), to.make_writer());
+                tokio::select! {
+                    _ = relay_x11(remote, screen, cookie, ask) => {}
+                    // Also ends when the connection is dropped.
+                    _ = windows.wait_for(|open| !open) => {}
+                }
+                let _ = to.close().await;
             });
         }
         Ok(())
@@ -109,8 +118,7 @@ impl client::Handler for Handler {
 
 /// Checks the one-time cookie we gave the server, puts in the one of the local X
 /// server, if any, then relays.
-async fn relay_x11(channel: Channel<Msg>, screen: Screen, cookie: [u8; 16], ask: Asker) -> Result<()> {
-    let mut remote = channel.into_stream();
+async fn relay_x11(mut remote: impl AsyncRead + AsyncWrite + Unpin, screen: Screen, cookie: [u8; 16], ask: Asker) -> Result<()> {
     let mut head = [0u8; 12];
     remote.read_exact(&mut head).await?;
     let little = match head[0] {
@@ -156,6 +164,7 @@ async fn relay_x11(channel: Channel<Msg>, screen: Screen, cookie: [u8; 16], ask:
 pub struct Connection {
     pub handle: client::Handle<Handler>,
     x11: Option<[u8; 16]>,
+    windows: watch::Sender<bool>,
 }
 
 impl Connection {
@@ -171,12 +180,14 @@ impl Connection {
             keys::key::safe_rng().fill_bytes(&mut cookie);
             (d, cookie)
         });
+        let (windows, windows_rx) = watch::channel(true);
         let handler = Handler {
             host: p.host.clone(),
             port: p.port,
             known_hosts: p.known_hosts.clone(),
             ask: ask.clone(),
             x11,
+            windows: windows_rx,
         };
         let tcp = tokio::time::timeout(
             Duration::from_secs(15),
@@ -189,7 +200,13 @@ impl Connection {
         if !authenticate(&mut handle, p, &ask).await? {
             return Err("access denied: no authentication method was accepted".into());
         }
-        Ok(Self { handle, x11: x11.map(|x| x.1) })
+        Ok(Self { handle, x11: x11.map(|x| x.1), windows })
+    }
+
+    /// Closes windows of the server's programs, which would otherwise keep the
+    /// connection open. Copying of files goes on.
+    pub fn close_windows(&self) {
+        self.windows.send_replace(false);
     }
 
     pub async fn shell(&self, cols: u32, rows: u32) -> Result<(ChannelReadHalf, ChannelWriteHalf<Msg>)> {

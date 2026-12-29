@@ -58,7 +58,8 @@ type Wake = Arc<dyn Fn() + Send + Sync>;
 
 #[derive(Clone)]
 pub struct Proxy {
-    tx: mpsc::UnboundedSender<Cmd>,
+    /// Weak: the terminal lives in the task, which ends when `Session` drops its sender.
+    tx: mpsc::WeakUnboundedSender<Cmd>,
     shared: Arc<Mutex<Shared>>,
     size: Arc<Mutex<WindowSize>>,
     theme: usize,
@@ -74,7 +75,9 @@ impl EventListener for Proxy {
             Event::TextAreaSizeRequest(f) => f(*self.size.lock().unwrap()),
             _ => return,
         };
-        let _ = self.tx.send(Cmd::Input(answer.into_bytes()));
+        if let Some(tx) = self.tx.upgrade() {
+            let _ = tx.send(Cmd::Input(answer.into_bytes()));
+        }
     }
 }
 
@@ -99,7 +102,7 @@ impl Session {
             load: Load::Waiting,
         }));
         let size = Arc::new(Mutex::new(WindowSize { num_lines: 24, num_cols: 80, cell_width: 8, cell_height: 16 }));
-        let proxy = Proxy { tx: tx.clone(), shared: shared.clone(), size: size.clone(), theme };
+        let proxy = Proxy { tx: tx.downgrade(), shared: shared.clone(), size: size.clone(), theme };
         // A server must not be able to change the clipboard on its own.
         let config = Config { scrolling_history: scrollback, osc52: Osc52::Disabled, ..Default::default() };
         let term = Arc::new(FairMutex::new(Term::new(config, &TermSize::new(80, 24), proxy)));
@@ -124,6 +127,15 @@ impl Session {
 
     pub fn send(&self, cmd: Cmd) {
         let _ = self.tx.send(cmd);
+    }
+}
+
+/// Windows of the server go away with the session, however it ends.
+struct Windows(Arc<Connection>);
+
+impl Drop for Windows {
+    fn drop(&mut self) {
+        self.0.close_windows();
     }
 }
 
@@ -153,6 +165,7 @@ impl Task {
             // The tab was closed while connecting.
             _ = async { while !rx.is_closed() || !rx.is_empty() { tokio::time::sleep(Duration::from_millis(200)).await } } => return Ok(()),
         };
+        let _windows = Windows(conn.clone());
         let WindowSize { num_cols, num_lines, .. } = *self.size.lock().unwrap();
         let (mut out, input) = conn.shell(num_cols.into(), num_lines.into()).await?;
         self.shared.lock().unwrap().status = Status::Open;

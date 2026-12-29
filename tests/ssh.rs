@@ -135,6 +135,55 @@ async fn compression_shrinks_traffic() {
     assert!(sizes[0] > 20_000_000 && sizes[1] < 1_000_000, "{sizes:?}");
 }
 
+/// A window kept its connection, and so its program, alive after the session.
+#[tokio::test]
+async fn windows_close_with_the_session() {
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let display = l.local_addr().unwrap().port() - 6000;
+    let p = Profile { x11: Some(Screen::Own(display)), ..profile("closing") };
+    let rt = tokio::runtime::Handle::current();
+    let s = winminal::session::Session::start(&rt, p, 100, 0, Arc::new(|| {}));
+    for _ in 0..50 {
+        if let Some(Ask::HostKey { reply, .. }) = s.shared.lock().unwrap().asks.pop_front() { let _ = reply.send(true); }
+        if s.shared.lock().unwrap().status == winminal::session::Status::Open { break; }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    s.send(winminal::session::Cmd::Input(b"exec -a closing-test xclock\n".to_vec()));
+    let mut x = tokio::time::timeout(Duration::from_secs(5), l.accept()).await.unwrap().unwrap().0;
+    let watcher = Connection::open(&profile("closing2"), accept()).await.unwrap();
+    let count = "pgrep -fc '^closing-tes[t]'";
+    assert_eq!(watcher.exec(count).await.unwrap().trim(), "1");
+    drop(s);
+    let mut rest = vec![];
+    let closed = tokio::time::timeout(Duration::from_secs(5), x.read_to_end(&mut rest)).await;
+    assert!(closed.is_ok(), "the window stayed open");
+    for _ in 0..30 {
+        if watcher.exec(count).await.unwrap().trim() == "0" { return; }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("the program is still running");
+}
+
+/// Files in the clipboard keep the connection, but not its windows.
+#[tokio::test]
+async fn windows_close_while_the_connection_stays() {
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let display = l.local_addr().unwrap().port() - 6000;
+    let c = Connection::open(&Profile { x11: Some(Screen::Own(display)), ..profile("staying") }, accept()).await.unwrap();
+    let (mut rx, tx) = c.shell(80, 24).await.unwrap();
+    tokio::spawn(async move { while rx.wait().await.is_some() {} });
+    tx.data_bytes(&b"(exec -a staying-test xclock) &\n"[..]).await.unwrap();
+    let _window = tokio::time::timeout(Duration::from_secs(5), l.accept()).await.unwrap().unwrap();
+    let count = "pgrep -fc '^staying-tes[t]'";
+    assert_eq!(c.exec(count).await.unwrap().trim(), "1");
+    c.close_windows();
+    for _ in 0..30 {
+        if c.exec(count).await.unwrap().trim() == "0" { return; }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("the program is still running");
+}
+
 #[tokio::test]
 async fn x11_reaches_local_display_without_cookie() {
     let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
