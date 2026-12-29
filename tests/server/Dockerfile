@@ -1,5 +1,5 @@
 FROM debian:stable-slim
-RUN apt-get update -q && apt-get install -qy --no-install-recommends openssh-server xauth x11-utils procps mc putty-tools && rm -rf /var/lib/apt/lists/*
+RUN apt-get update -q && apt-get install -qy --no-install-recommends openssh-server xauth x11-utils x11-apps procps mc putty-tools && rm -rf /var/lib/apt/lists/*
 RUN useradd -m -s /bin/bash test && echo 'test:test' | chpasswd && mkdir -p /run/sshd && ssh-keygen -A
 RUN printf 'X11Forwarding yes\nX11UseLocalhost yes\nAllowTcpForwarding yes\nMaxStartups 100\nTrustedUserCAKeys /keys/ca.pub\n' > /etc/ssh/sshd_config.d/test.conf
 # Throwaway keys for the login tests, which fetch them from /keys.

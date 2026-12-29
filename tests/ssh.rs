@@ -21,7 +21,7 @@ fn profile(name: &str) -> Profile {
         key_file: None,
         cert_file: None,
         use_agent: false,
-        x11_display: None,
+        x11: None,
         known_hosts: temp(name).join("known_hosts"),
     }
 }
@@ -116,7 +116,7 @@ async fn folder_round_trip() {
 async fn x11_reaches_local_display_without_cookie() {
     let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let display = l.local_addr().unwrap().port() - 6000;
-    let c = Connection::open(&Profile { x11_display: Some(display), ..profile("x11") }, accept()).await.unwrap();
+    let c = Connection::open(&Profile { x11: Some(Screen::Own(display)), ..profile("x11") }, accept()).await.unwrap();
     let (mut rx, tx) = c.shell(80, 24).await.unwrap();
     tx.data_bytes(&b"xdpyinfo; echo code=$?\n"[..]).await.unwrap();
     let mut out = String::new();
@@ -212,7 +212,7 @@ async fn tells_when_there_is_no_x_server() {
         Ask::Note(text) => drop(tx.send(text)),
         Ask::Secret { .. } => {}
     });
-    let c = Connection::open(&Profile { x11_display: Some(port - 6000), ..profile("nox") }, ask).await.unwrap();
+    let c = Connection::open(&Profile { x11: Some(Screen::Own(port - 6000)), ..profile("nox") }, ask).await.unwrap();
     let (mut out, input) = c.shell(80, 24).await.unwrap();
     tokio::spawn(async move { while out.wait().await.is_some() {} });
     input.data_bytes(&b"xdpyinfo\n"[..]).await.unwrap();

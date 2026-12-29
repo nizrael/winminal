@@ -69,6 +69,8 @@ pub struct Settings {
     pub scrollback: usize,
     pub copy_on_select: bool,
     pub right_click_paste: bool,
+    /// Use an X server of the person instead of the built-in one.
+    pub x11_own: bool,
     pub x11_display: u16,
     pub server_load: bool,
     /// How much of the desktop shines through the window, in percent.
@@ -80,7 +82,7 @@ pub const MAX_TRANSPARENCY: u8 = 60;
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { font_size: 14.0, theme: 0, scrollback: 5000, copy_on_select: true, right_click_paste: true, x11_display: 0, server_load: true, transparency: 30, check_updates: true }
+        Self { font_size: 14.0, theme: 0, scrollback: 5000, copy_on_select: true, right_click_paste: true, x11_own: false, x11_display: 0, server_load: true, transparency: 30, check_updates: true }
     }
 }
 

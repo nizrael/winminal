@@ -3,7 +3,7 @@ use crate::import::{self, Found};
 use crate::load;
 use crate::look::{self, BUSY, Card, Clicked, DANGER, Icon, Look, MUTED, OK, SessionIcon, primary, secondary};
 use crate::session::{Load, Session, Status};
-use crate::ssh::{Ask, Profile};
+use crate::ssh::{Ask, Profile, Screen};
 use crate::store::{self, Saved, Store};
 use crate::update::{self, State, Updater};
 use crate::view::{self, ViewState};
@@ -79,6 +79,7 @@ impl App {
     fn start(&self, ctx: &egui::Context, c: &Saved) -> Session {
         let path = |s: &str| (!s.trim().is_empty()).then(|| s.trim().into());
         let _ = std::fs::create_dir_all(store::dir());
+        let set = &self.store.settings;
         let profile = Profile {
             host: c.host.clone(),
             port: c.port,
@@ -87,11 +88,10 @@ impl App {
             key_file: path(&c.key_file),
             cert_file: path(&c.cert_file),
             use_agent: c.use_agent,
-            x11_display: c.x11.then_some(self.store.settings.x11_display),
+            x11: c.x11.then_some(if set.x11_own { Screen::Own(set.x11_display) } else { Screen::BuiltIn }),
             known_hosts: store::dir().join("known_hosts"),
         };
         let ctx = ctx.clone();
-        let set = &self.store.settings;
         Session::start(&self.rt, profile, set.scrollback, set.theme, Arc::new(move || ctx.request_repaint()))
     }
 
@@ -257,7 +257,7 @@ impl App {
                 e.value.secret = None;
             }
             ui.checkbox(&mut e.value.use_agent, "Use SSH agent (OpenSSH, Pageant)");
-            ui.checkbox(&mut e.value.x11, "Forward X11 (needs VcXsrv or another X server)");
+            ui.checkbox(&mut e.value.x11, "Show windows of Linux programs here (X11)");
             ui.add_space(12.0);
             let ok = !e.value.host.trim().is_empty() && e.port.trim().parse::<u16>().is_ok_and(|p| p > 0);
             ui.horizontal(|ui| {
@@ -332,8 +332,16 @@ impl App {
                 ui.label("Scrollback lines");
                 ui.add(egui::DragValue::new(&mut s.scrollback).range(0..=100_000).speed(50.0));
                 ui.end_row();
-                ui.label("X11 display number");
-                ui.add(egui::DragValue::new(&mut s.x11_display).range(0..=99));
+                ui.label("Linux windows (X11)");
+                ui.horizontal(|ui| {
+                    egui::ComboBox::from_id_salt("x11").width(200.0).selected_text(if s.x11_own { "Another X server" } else { "Built-in" }).show_ui(ui, |ui| {
+                        ui.selectable_value(&mut s.x11_own, false, "Built-in");
+                        ui.selectable_value(&mut s.x11_own, true, "Another X server");
+                    });
+                    if s.x11_own {
+                        ui.add(egui::DragValue::new(&mut s.x11_display).range(0..=99).prefix(":"));
+                    }
+                });
                 ui.end_row();
             });
             ui.add_space(6.0);

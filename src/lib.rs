@@ -12,3 +12,4 @@ pub mod stats;
 pub mod store;
 pub mod update;
 pub mod view;
+pub mod xserver;

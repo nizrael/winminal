@@ -22,9 +22,17 @@ pub struct Profile {
     /// OpenSSH certificate for `key_file`; `<key>-cert.pub` is used if present.
     pub cert_file: Option<PathBuf>,
     pub use_agent: bool,
-    /// Local X server display number, when X11 forwarding is on.
-    pub x11_display: Option<u16>,
+    /// Where windows of the server are shown, when X11 forwarding is on.
+    pub x11: Option<Screen>,
     pub known_hosts: PathBuf,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Screen {
+    /// Started by us when needed.
+    BuiltIn,
+    /// Display number of an X server that is running on this computer.
+    Own(u16),
 }
 
 /// Questions for the person. Dropping the sender counts as "no".
@@ -43,7 +51,7 @@ pub struct Handler {
     port: u16,
     known_hosts: PathBuf,
     ask: Asker,
-    x11: Option<(u16, [u8; 16])>,
+    x11: Option<(Screen, [u8; 16])>,
 }
 
 impl client::Handler for Handler {
@@ -86,19 +94,20 @@ impl client::Handler for Handler {
         _session: &mut client::Session,
     ) -> Result<()> {
         // Without forwarding requested, dropping `reply` rejects the channel.
-        if let Some((display, cookie)) = self.x11 {
+        if let Some((screen, cookie)) = self.x11 {
             reply.accept().await;
             let ask = self.ask.clone();
             tokio::spawn(async move {
-                let _ = relay_x11(channel, display, cookie, ask).await;
+                let _ = relay_x11(channel, screen, cookie, ask).await;
             });
         }
         Ok(())
     }
 }
 
-/// Checks the one-time cookie we gave the server, removes it, then relays.
-async fn relay_x11(channel: Channel<Msg>, display: u16, cookie: [u8; 16], ask: Asker) -> Result<()> {
+/// Checks the one-time cookie we gave the server, puts in the one of the local X
+/// server, if any, then relays.
+async fn relay_x11(channel: Channel<Msg>, screen: Screen, cookie: [u8; 16], ask: Asker) -> Result<()> {
     let mut remote = channel.into_stream();
     let mut head = [0u8; 12];
     remote.read_exact(&mut head).await?;
@@ -116,12 +125,28 @@ async fn relay_x11(channel: Channel<Msg>, display: u16, cookie: [u8; 16], ask: A
     if data != cookie {
         return Err("X11 cookie mismatch".into());
     }
-    head[6..10].fill(0);
+    let lease = match screen {
+        Screen::BuiltIn => Some(crate::xserver::lease().await.inspect_err(|e| ask(Ask::Note(format!("Can't show a window of the server: {e}"))))?),
+        Screen::Own(_) => None,
+    };
+    let (display, name, key) = match (&lease, screen) {
+        (Some(l), _) => (l.display, &b"MIT-MAGIC-COOKIE-1"[..], &l.key[..]),
+        (None, Screen::Own(d)) => (d, &b""[..], &b""[..]),
+        (None, Screen::BuiltIn) => unreachable!(),
+    };
+    let put = |n: usize| if little { (n as u16).to_le_bytes() } else { (n as u16).to_be_bytes() };
+    head[6..8].copy_from_slice(&put(name.len()));
+    head[8..10].copy_from_slice(&put(key.len()));
+    let mut start = head.to_vec();
+    for part in [name, key] {
+        start.extend(part);
+        start.resize(12 + pad(start.len() - 12), 0);
+    }
     let mut local = tokio::net::TcpStream::connect(("127.0.0.1", 6000 + display)).await.inspect_err(|_| {
-        ask(Ask::Note(format!("The server wants to open a window, but no X server is running on this computer. Start VcXsrv with display number {display}.")));
+        ask(Ask::Note(format!("The server wants to open a window, but no X server with display number {display} is running on this computer. Start it, or use the built-in one (Settings).")));
     })?;
     local.set_nodelay(true)?;
-    local.write_all(&head).await?;
+    local.write_all(&start).await?;
     tokio::io::copy_bidirectional(&mut remote, &mut local).await?;
     Ok(())
 }
@@ -135,7 +160,7 @@ impl Connection {
     pub async fn open(p: &Profile, ask: Asker) -> Result<Self> {
         let mut config = client::Config::default();
         config.keepalive_interval = Some(Duration::from_secs(30));
-        let x11 = p.x11_display.map(|d| {
+        let x11 = p.x11.map(|d| {
             let mut cookie = [0u8; 16];
             use keys::ssh_key::rand_core::Rng;
             keys::key::safe_rng().fill_bytes(&mut cookie);
