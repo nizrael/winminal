@@ -1,4 +1,5 @@
 //! How the window looks: colors, frosted glass, icons, common widgets.
+use crate::local::{Kind, Shell};
 use eframe::egui::{self, Align2, Color32, CornerRadius, FontId, Margin, Pos2, Rect, RichText, Shape, Stroke, StrokeKind, pos2, vec2};
 use eframe::egui_glow::{CallbackFn, ShaderVersion};
 use eframe::glow::{self, HasContext as _};
@@ -359,26 +360,6 @@ pub fn secondary(text: &str) -> egui::Button<'_> {
     egui::Button::new(text).min_size(vec2(100.0, 38.0))
 }
 
-/// A button with a second one attached to it, as one shape. Each comes with a
-/// tooltip. Tells which of them was clicked.
-pub fn split_button(ui: &mut egui::Ui, main: (&str, &str), extra: Option<(&str, &str)>) -> (bool, bool) {
-    const R: u8 = 10;
-    let left = if extra.is_some() { CornerRadius { nw: R, sw: R, ne: 0, se: 0 } } else { CornerRadius::same(R) };
-    let right = CornerRadius { nw: 0, sw: 0, ne: R, se: R };
-    // As wide as needed, so that a row breaks only between whole buttons.
-    let width = |text: &str, size| ui.painter().layout_no_wrap(text.to_owned(), FontId::proportional(size), pal().text).size().x + 24.0;
-    let widths = (width(main.0, 14.0), extra.map_or(0.0, |e| width(e.0, 12.5)));
-    let (rect, _) = ui.allocate_exact_size(vec2(widths.0 + widths.1, 34.0), egui::Sense::hover());
-    let mut part = |area: Rect, text: RichText, tip: &str, round| {
-        ui.put(area, egui::Button::new(text).corner_radius(round).min_size(area.size())).on_hover_text(tip).clicked()
-    };
-    let cut = rect.left() + widths.0;
-    let first = part(rect.with_max_x(cut), RichText::new(main.0), main.1, left);
-    // The edges in the middle lie on each other.
-    let second = extra.is_some_and(|e| part(rect.with_min_x(cut - 1.0), RichText::new(e.0).size(12.5).color(pal().muted), e.1, right));
-    (first, second)
-}
-
 /// Up to three characters that stand for a server on its icon.
 fn initials(title: &str) -> String {
     if let Ok(ip) = title.parse::<std::net::Ipv4Addr>() {
@@ -406,10 +387,51 @@ fn hue(title: &str) -> Color32 {
 
 /// A colored glass tile with the initials of a server.
 pub fn avatar(p: &egui::Painter, rect: Rect, title: &str, strong: bool) {
-    let c = hue(title);
+    tile(p, rect, hue(title), strong);
+    p.text(rect.center(), Align2::CENTER_CENTER, initials(title), FontId::proportional(rect.height() * 0.36), on_tile());
+}
+
+fn tile(p: &egui::Painter, rect: Rect, c: Color32, strong: bool) {
     p.rect_filled(rect, 12.0, c.gamma_multiply(if strong { 0.5 } else { 0.24 }));
     p.rect_stroke(rect, 12.0, Stroke::new(1.0, c.gamma_multiply(if strong { 1.0 } else { 0.45 })), StrokeKind::Inside);
-    p.text(rect.center(), Align2::CENTER_CENTER, initials(title), FontId::proportional(rect.height() * 0.36), if pal().light { pal().text } else { Color32::WHITE });
+}
+
+fn on_tile() -> Color32 {
+    if pal().light { pal().text } else { Color32::WHITE }
+}
+
+/// The same tile with a drawn picture for a shell of this computer.
+pub fn shell_avatar(p: &egui::Painter, rect: Rect, shell: &Shell, strong: bool) {
+    let at = |x: f32, y: f32| rect.center() + vec2(x, y) * (rect.height() / 44.0);
+    let line = Stroke::new(3.0 * rect.height() / 44.0, on_tile());
+    match shell.kind {
+        Kind::PowerShell => {
+            // The new PowerShell has a color of its own.
+            tile(p, rect, if shell.program.ends_with("pwsh.exe") { hex(0x35c4c8) } else { hex(0x4f8dff) }, strong);
+            p.line(vec![at(-9.0, -9.0), at(0.5, 0.0), at(-9.0, 9.0)], line);
+            p.line_segment([at(2.0, 9.0), at(11.0, 9.0)], line);
+        }
+        Kind::Cmd => {
+            tile(p, rect, hex(0x9aa4b8), strong);
+            p.text(at(0.0, 0.0), Align2::CENTER_CENTER, r"C:\_", FontId::monospace(rect.height() * 0.34), on_tile());
+        }
+        Kind::Wsl => {
+            tile(p, rect, hex(0xf2b84b), strong);
+            let oval = |x, y, w, h, c| p.add(egui::epaint::EllipseShape::filled(at(x, y), vec2(w, h) * (rect.height() / 44.0), c));
+            let (black, white, orange) = (hex(0x14171f), hex(0xf4f6fa), hex(0xf5a623));
+            // A penguin: feet, body, head, belly, eyes, beak.
+            oval(-5.5, 14.0, 5.0, 2.4, orange);
+            oval(5.5, 14.0, 5.0, 2.4, orange);
+            oval(0.0, 4.0, 10.5, 11.0, black);
+            oval(0.0, -7.0, 7.0, 7.5, black);
+            oval(0.0, 5.5, 7.0, 8.5, white);
+            for x in [-2.6, 2.6] {
+                oval(x, -8.5, 2.1, 2.5, white);
+                oval(x * 0.8, -8.2, 0.9, 1.1, black);
+            }
+            oval(0.0, -4.6, 3.0, 1.7, orange);
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -478,6 +500,7 @@ pub enum Clicked {
 
 pub struct SessionIcon<'a> {
     pub title: &'a str,
+    pub shell: Option<&'a Shell>,
     /// Tells apart several sessions on one server; 1 is not shown.
     pub number: usize,
     pub address: &'a str,
@@ -496,7 +519,10 @@ pub fn session_icon(ui: &mut egui::Ui, s: &SessionIcon<'_>) -> Clicked {
     if hovered && !s.active {
         p.rect_filled(tile.expand(2.0), 14.0, pal().card);
     }
-    avatar(p, tile, s.title, s.active);
+    match s.shell {
+        Some(shell) => shell_avatar(p, tile, shell, s.active),
+        None => avatar(p, tile, s.title, s.active),
+    }
     if s.active {
         marker(p, row.with_max_y(tile.bottom() + 2.0));
     }
@@ -569,6 +595,29 @@ pub fn card(ui: &mut egui::Ui, i: usize, title: &str, address: &str) -> Option<C
         action = Some(Card::Edit);
     }
     action
+}
+
+/// A card of a shell, half as wide. Tells whether to open it, and whether to
+/// do so with administrator rights.
+pub fn shell_card(ui: &mut egui::Ui, width: f32, shell: &Shell, admin: bool) -> (bool, bool) {
+    let (rect, resp) = ui.allocate_exact_size(vec2(width, 66.0), egui::Sense::click());
+    let hovered = resp.contains_pointer();
+    let p = ui.painter();
+    p.rect_filled(rect, RADIUS, if hovered { pal().hover } else { pal().card });
+    edge(p, rect);
+    shell_avatar(p, Rect::from_min_size(rect.min + vec2(11.0, 11.0), vec2(44.0, 44.0)), shell, hovered);
+    let room = width - 69.0 - if admin { 84.0 } else { 12.0 };
+    let line = |text: &str, size, color, y| {
+        let mut job = egui::text::LayoutJob::simple_singleline(text.to_owned(), FontId::proportional(size), color);
+        job.wrap = egui::text::TextWrapping::truncate_at_width(room);
+        p.galley(rect.min + vec2(69.0, y), p.layout_job(job), color);
+    };
+    line(&shell.name, 16.0, pal().text, 13.0);
+    line(&shell.program.file_name().unwrap_or_default().to_string_lossy(), 13.0, pal().muted, 37.0);
+    let open = resp.clicked();
+    let inner = egui::UiBuilder::new().id_salt(&shell.name).max_rect(rect.shrink(14.0)).layout(egui::Layout::right_to_left(egui::Align::Center));
+    let mut ui = ui.new_child(inner);
+    (open, admin && ui.button("Admin").on_hover_text("With administrator rights, in a separate window").clicked())
 }
 
 fn style(ctx: &egui::Context) {

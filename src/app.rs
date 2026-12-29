@@ -248,6 +248,7 @@ impl App {
                     };
                     let icon = SessionIcon {
                         title: t.saved.title(),
+                        shell: t.shell.as_ref(),
                         number: 1 + self.tabs[..i].iter().filter(|o| o.saved.title() == t.saved.title()).count(),
                         address: &t.shell.as_ref().map_or_else(|| t.saved.address(), |s| s.program.display().to_string()),
                         state,
@@ -312,14 +313,14 @@ impl App {
                     self.edit(None, value);
                 }
             });
-            if !self.shells.is_empty() {
-                ui.add_space(14.0);
-                self.shell_list(ui);
-            }
             ui.add_space(14.0);
             let q = self.quick.trim().to_lowercase();
             let mut action = None;
             egui::ScrollArea::vertical().show(ui, |ui| {
+                if !self.shells.is_empty() {
+                    self.shell_list(ui);
+                    ui.add_space(10.0);
+                }
                 for (i, c) in self.store.connections.iter().enumerate() {
                     let address = c.address();
                     if !c.title().to_lowercase().contains(&q) && !address.to_lowercase().contains(&q) {
@@ -343,21 +344,23 @@ impl App {
         })));
     }
 
-    /// Buttons for the shells of this computer.
+    /// Cards for the shells of this computer.
     fn shell_list(&mut self, ui: &mut egui::Ui) {
         let (mut open, mut admin) = (None, None);
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing.x = 12.0;
-            for s in &self.shells {
-                let admin_too = !self.elevated && s.kind != Kind::Wsl;
-                let tip = format!("{} with administrator rights, in a window of its own", s.name);
-                match look::split_button(ui, (&s.name, &s.program.display().to_string()), admin_too.then_some(("Admin", &tip))) {
-                    (true, _) => open = Some(s.clone()),
-                    (_, true) => admin = Some(s.name.clone()),
-                    _ => {}
+        let columns = if ui.available_width() < 480.0 { 1 } else { 2 };
+        let width = (ui.available_width() - 8.0 * (columns - 1) as f32) / columns as f32;
+        for row in self.shells.chunks(columns) {
+            ui.horizontal(|ui| {
+                for s in row {
+                    match look::shell_card(ui, width, s, !self.elevated && s.kind != Kind::Wsl) {
+                        (_, true) => admin = Some(s.name.clone()),
+                        (true, _) => open = Some(s.clone()),
+                        _ => {}
+                    }
                 }
-            }
-        });
+            });
+            ui.add_space(2.0);
+        }
         if let Some(s) = open {
             self.open_shell(ui.ctx(), s);
         }
