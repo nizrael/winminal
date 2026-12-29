@@ -40,22 +40,44 @@ pub struct Look {
     backdrop: egui::TextureHandle,
     /// None when the graphics driver can't do it; dialogs are opaque then.
     blur: Option<Arc<Blur>>,
+    #[cfg(windows)]
+    window: Option<windows_sys::Win32::Foundation::HWND>,
 }
 
 impl Look {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         style(&cc.egui_ctx);
         fonts(&cc.egui_ctx);
-        native_window(cc);
+        // The title bar; also makes the blur behind the window a dark one.
+        cc.egui_ctx.send_viewport_cmd(egui::ViewportCommand::SetTheme(egui::SystemTheme::Dark));
         Self {
             backdrop: cc.egui_ctx.load_texture("backdrop", backdrop(), egui::TextureOptions::LINEAR),
             blur: cc.gl.as_ref().and_then(|gl| Blur::new(gl)).map(Arc::new),
+            #[cfg(windows)]
+            window: native_window(cc),
         }
     }
 
-    pub fn paint_backdrop(&self, ui: &egui::Ui) {
+    /// Windows 11 blurs the desktop behind the window, also under the title bar.
+    /// Older versions show it as it is.
+    pub fn set_transparent(&self, _on: bool) {
+        #[cfg(windows)]
+        if let Some(window) = self.window {
+            use windows_sys::Win32::Graphics::Dwm::*;
+            let solid = u32::from_le_bytes([BASE[0], BASE[1], BASE[2], 0]);
+            let kind = if _on { DWMSBT_TRANSIENTWINDOW } else { DWMSBT_NONE } as u32;
+            let caption = if _on { DWMWA_COLOR_DEFAULT } else { solid };
+            for (what, value) in [(DWMWA_SYSTEMBACKDROP_TYPE, kind), (DWMWA_CAPTION_COLOR, caption)] {
+                // Fails harmlessly where it isn't supported.
+                unsafe { DwmSetWindowAttribute(window, what as u32, (&raw const value).cast(), 4) };
+            }
+        }
+    }
+
+    /// `transparency` is from 0 to 1.
+    pub fn paint_backdrop(&self, ui: &egui::Ui, transparency: f32) {
         let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
-        ui.painter().image(self.backdrop.id(), ui.ctx().content_rect(), uv, Color32::WHITE);
+        ui.painter().image(self.backdrop.id(), ui.ctx().content_rect(), uv, Color32::WHITE.gamma_multiply(1.0 - transparency));
     }
 
     /// Shows a dialog; true when it was dismissed with Escape or a click outside.
@@ -517,20 +539,13 @@ pub fn release_memory() {
     }
 }
 
-/// Sets up the native window. Colors the title bar like the content;
-/// Windows 10 only knows a dark one.
-fn native_window(cc: &eframe::CreationContext<'_>) {
-    cc.egui_ctx.send_viewport_cmd(egui::ViewportCommand::SetTheme(egui::SystemTheme::Dark));
-    #[cfg(windows)]
-    {
-        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-        use windows_sys::Win32::Graphics::Dwm::{DWMWA_CAPTION_COLOR, DwmSetWindowAttribute};
-        let Ok(RawWindowHandle::Win32(h)) = cc.window_handle().map(|h| h.as_raw()) else { return };
-        let color = u32::from_le_bytes([BASE[0], BASE[1], BASE[2], 0]);
-        crate::dpi::follow_windows(h.hwnd.get() as _);
-        // Fails harmlessly where it isn't supported.
-        unsafe { DwmSetWindowAttribute(h.hwnd.get() as _, DWMWA_CAPTION_COLOR as u32, (&raw const color).cast(), 4) };
-    }
+#[cfg(windows)]
+fn native_window(cc: &eframe::CreationContext<'_>) -> Option<windows_sys::Win32::Foundation::HWND> {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    let RawWindowHandle::Win32(h) = cc.window_handle().ok()?.as_raw() else { return None };
+    let window = h.hwnd.get() as _;
+    crate::dpi::follow_windows(window);
+    Some(window)
 }
 
 /// System fonts look native and keep the program small.

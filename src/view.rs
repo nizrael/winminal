@@ -179,13 +179,15 @@ pub fn show(ui: &mut egui::Ui, s: &Session, st: &mut ViewState, set: &Settings, 
     }
     mouse(ui, s, st, set, &resp, origin, cell, (cols, rows));
     menu(s, st, &resp);
-    paint(ui, &s.term.lock(), theme, &font, rect, origin, cell, focused);
+    // Black text on a light background needs that background.
+    let through = if THEMES[theme].name == "Light" { 0.0 } else { 0.6 * set.transparency as f32 / 100.0 };
+    paint(ui, &s.term.lock(), theme, THEMES[theme].opacity - through, &font, rect, origin, cell, focused);
 }
 
 #[allow(clippy::too_many_arguments)]
-fn paint(ui: &egui::Ui, term: &Term<Proxy>, theme: usize, font: &FontId, rect: Rect, origin: Pos2, cell: Vec2, focused: bool) {
+fn paint(ui: &egui::Ui, term: &Term<Proxy>, theme: usize, opacity: f32, font: &FontId, rect: Rect, origin: Pos2, cell: Vec2, focused: bool) {
     let p = ui.painter_at(rect);
-    p.rect_filled(rect, crate::look::RADIUS, background(theme).gamma_multiply(THEMES[theme].opacity));
+    p.rect_filled(rect, crate::look::RADIUS, background(theme).gamma_multiply(opacity));
     let content = term.renderable_content();
     let color = |c: Color| {
         let i = match c {

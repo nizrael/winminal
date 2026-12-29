@@ -51,8 +51,11 @@ impl App {
             Err(e) => (Store::default(), Some(format!("Can't read the settings file, so changes won't be saved: {e}"))),
         };
         store.settings.theme = store.settings.theme.min(view::THEMES.len() - 1);
+        store.settings.transparency = store.settings.transparency.min(store::MAX_TRANSPARENCY);
+        let look = Look::new(cc);
+        look.set_transparent(store.settings.transparency > 0);
         Self {
-            look: Look::new(cc),
+            look,
             rt, store, broken: error.is_some(), tabs: vec![], active: None, next_id: 0, quick: String::new(), quick_port: "22".into(),
             editor: None, delete: None, settings: false, answers: vec![], error, hidden: false,
         }
@@ -306,6 +309,9 @@ impl App {
                     }
                 });
                 ui.end_row();
+                ui.label("Transparency");
+                ui.add(egui::Slider::new(&mut s.transparency, 0..=store::MAX_TRANSPARENCY).suffix("%"));
+                ui.end_row();
                 ui.label("Font size");
                 ui.add(egui::DragValue::new(&mut s.font_size).range(8.0..=32.0).speed(0.1).max_decimals(1));
                 ui.end_row();
@@ -324,6 +330,9 @@ impl App {
             ui.add_space(12.0);
             ui.horizontal(|ui| done = ui.add(primary("Done")).clicked());
         });
+        if before.transparency != self.store.settings.transparency {
+            self.look.set_transparent(self.store.settings.transparency > 0);
+        }
         if before != self.store.settings && !ctx.input(|i| i.pointer.any_down()) || done || r {
             self.save();
         }
@@ -502,6 +511,11 @@ impl eframe::App for App {
         self.look.destroy(gl);
     }
 
+    /// Whatever isn't painted shows the desktop.
+    fn clear_color(&self, _: &egui::Visuals) -> [f32; 4] {
+        [0.0; 4]
+    }
+
     /// Also runs while the window is minimized, unlike `ui`.
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         let hidden = ctx.input(|i| i.viewport().minimized == Some(true));
@@ -516,7 +530,7 @@ impl eframe::App for App {
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
-        self.look.paint_backdrop(ui);
+        self.look.paint_backdrop(ui, self.store.settings.transparency as f32 / 100.0);
         let gap = look::GAP;
         let bar = look::glass().inner_margin(Margin::symmetric(0, 8)).outer_margin(Margin { right: 0, ..Margin::same(gap) });
         egui::Panel::left("sessions").frame(bar).exact_size(78.0).resizable(false).show_separator_line(false).show(ui, |ui| self.side_bar(ui));
