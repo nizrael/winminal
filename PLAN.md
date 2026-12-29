@@ -11,6 +11,7 @@ Every step ends with tests and its own commit. The current version is on the
 - [x] Login by password, key, `.ppk`, certificate and agent
 - [x] Import of connections from PuTTY and WinSCP
 - [x] Compression of the traffic
+- [x] Optional master password
 - [x] Load of the server below the terminal
 - [x] Port forwarding: local (`-L`), remote (`-R`), SOCKS proxy (`-D`), changed in open sessions too
 
@@ -24,7 +25,7 @@ Every step ends with tests and its own commit. The current version is on the
 
 **Interface**
 - [x] Glass, sessions as icons on the left, transparency
-- [x] Themes for the whole window
+- [x] Themes for the whole window, title bar included
 - [x] Open sessions are remembered
 - [x] Several monitors with different scaling: dragging, minimizing to the right taskbar
 - [x] Less memory: returned after the start and when minimized
@@ -38,14 +39,9 @@ Every step ends with tests and its own commit. The current version is on the
 
 - [ ] OpenSSH agent and Pageant
 - [ ] WSL
+- [ ] Master password
 - [ ] Own title bar: layouts at the maximize button, moving between screens
 - [ ] Sessions after Windows has restarted the computer for an update
-
-## Next: master password
-
-- [ ] Optional: off by default, passwords are then encrypted by Windows as now
-- [ ] When on: asked once after the start, passwords can't be read without it
-- [ ] Setting, changing and removing it; what to do when it is forgotten
 
 ## Later
 
@@ -60,6 +56,7 @@ Every step ends with tests and its own commit. The current version is on the
 - [ ] Empty folders when downloading
 
 **Convenience**
+- [ ] Forgetting the master password after a time without use
 - [ ] Search in the terminal history
 - [ ] Choice of font and own colors
 - [ ] Button for choosing the key file

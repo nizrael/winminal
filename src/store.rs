@@ -1,4 +1,5 @@
 //! Saved connections and settings in one JSON file; passwords are encrypted.
+use crate::master::{self, Key, Master};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
@@ -9,7 +10,8 @@ pub struct Saved {
     pub host: String,
     pub port: u16,
     pub user: String,
-    /// Encrypted for the current Windows user (DPAPI), in hex.
+    /// Encrypted for the current Windows user (DPAPI), in hex, and before that
+    /// with the master password if there is one.
     pub secret: Option<String>,
     pub key_file: String,
     pub cert_file: String,
@@ -98,6 +100,8 @@ impl Default for Settings {
 pub struct Store {
     pub connections: Vec<Saved>,
     pub settings: Settings,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub master: Option<Master>,
 }
 
 /// A session that was open when the program ended.
@@ -205,14 +209,42 @@ fn dpapi(_: &[u8], _: bool) -> Option<Vec<u8>> {
     None
 }
 
-pub fn encrypt(s: &str) -> Option<String> {
-    Some(dpapi(s.as_bytes(), true)?.iter().map(|b| format!("{b:02x}")).collect())
+pub fn protect(b: &[u8]) -> Option<Vec<u8>> {
+    dpapi(b, true)
 }
 
-pub fn decrypt(s: &str) -> Option<String> {
-    let bytes: Option<Vec<u8>> =
-        (0..s.len()).step_by(2).map(|i| u8::from_str_radix(s.get(i..i + 2)?, 16).ok()).collect();
-    String::from_utf8(dpapi(&bytes?, false)?).ok()
+pub fn unprotect(b: &[u8]) -> Option<Vec<u8>> {
+    dpapi(b, false)
+}
+
+pub fn hex(b: &[u8]) -> String {
+    b.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+pub fn unhex(s: &str) -> Option<Vec<u8>> {
+    (0..s.len()).step_by(2).map(|i| u8::from_str_radix(s.get(i..i + 2)?, 16).ok()).collect()
+}
+
+/// In front of passwords that are also encrypted with the master password.
+const MASTER: &str = "master:";
+
+pub fn needs_master(secret: &str) -> bool {
+    secret.starts_with(MASTER)
+}
+
+pub fn encrypt(password: &str, key: Option<&Key>) -> Option<String> {
+    Some(match key {
+        Some(k) => format!("{MASTER}{}", hex(&protect(&master::seal(k, password.as_bytes())?)?)),
+        None => hex(&protect(password.as_bytes())?),
+    })
+}
+
+pub fn decrypt(secret: &str, key: Option<&Key>) -> Option<String> {
+    let bytes = match secret.strip_prefix(MASTER) {
+        Some(s) => master::open(key?, &unprotect(&unhex(s)?)?)?,
+        None => unprotect(&unhex(secret)?)?,
+    };
+    String::from_utf8(bytes).ok()
 }
 
 #[cfg(test)]

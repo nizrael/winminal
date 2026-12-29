@@ -35,7 +35,9 @@ installs them only when you ask. The digital signature of every update is checke
 - Login by password, key (OpenSSH, `.ppk`), OpenSSH certificate, SSH agent
   (OpenSSH, Pageant) and keyboard-interactive.
 - The server's key is checked, with a warning if it has changed.
-- Passwords are encrypted by Windows (DPAPI) for the current user.
+- Passwords are encrypted by Windows (DPAPI) for the current user, and with a master password if you set one
+  (Settings; Argon2id and AES-256-GCM). It is asked for once after each start, when a saved password is needed,
+  and can't be recovered: whoever forgets it can only delete the saved passwords.
 - Import of connections from PuTTY (with forwarded ports) and WinSCP, without passwords: Settings → Import.
 - Optional compression of the traffic, on by default for connections that show windows of Linux programs.
 
@@ -126,6 +128,7 @@ scripts/test.sh --screen /tmp/shots # also takes screenshots of the window
 | `src/dpi.rs` | moving the window between screens with different scaling |
 | `src/import.rs` | reading connections of PuTTY and WinSCP |
 | `src/update.rs` | checking for and installing new versions |
+| `src/master.rs` | the master password |
 | `src/store.rs` | storing connections, passwords and open sessions |
 
 The icon is made from `assets/icon.png` by `scripts/make-icon.py`.

@@ -163,6 +163,13 @@ impl Look {
     }
 }
 
+/// Puts a dialog above another open one. A dialog that was shown before would
+/// come back at its old place below.
+pub fn raise(ctx: &egui::Context, id: &str) {
+    ctx.move_to_top(egui::LayerId::new(egui::Order::Foreground, egui::Id::unique(id)));
+    ctx.request_repaint();
+}
+
 fn apply(ctx: &egui::Context, theme: usize) {
     THEME.store(theme.min(PALETTES.len() - 1), Relaxed);
     // The menu of the title bar; also the color of the blur behind the window.
