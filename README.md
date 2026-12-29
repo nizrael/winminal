@@ -31,6 +31,8 @@ installs them only when you ask. The digital signature of every update is checke
 - The server's key is checked, with a warning if it has changed.
 - Passwords are encrypted by Windows (DPAPI) for the current user.
 - Windows of Linux programs open on your computer (X11). The X server is built in and runs only when needed.
+- Local sessions next to the servers: every installed PowerShell, Command Prompt and WSL are found by themselves.
+  "Admin" opens PowerShell or Command Prompt with administrator rights, in a separate window.
 - Compressed traffic, on by default for connections that show windows of Linux programs.
 - A strip below the terminal: CPU, GPU, memory and disks of the server (Linux), details on hover.
   NVIDIA, AMD and Intel cards are shown if the server reports their load. Only the open session is polled.
@@ -49,6 +51,8 @@ What isn't done or checked yet is listed in [PLAN.md](PLAN.md).
 | Menu | `Shift` + right click; just right click if the clipboard holds files |
 | Close a session | the cross on its icon, or middle click |
 | Scroll the history | wheel, `Shift+PageUp` / `Shift+PageDown` |
+
+In a local session files are pasted as their paths.
 
 A file from the server is downloaded at the moment you paste it in Explorer.
 
@@ -84,6 +88,7 @@ scripts/test.sh --screen /tmp/shots # also takes screenshots of the window
 | `src/files.rs` | transfer of files and folders over SFTP |
 | `src/clip.rs` | clipboard, files for Explorer |
 | `src/session.rs` | background work of one session |
+| `src/local.rs` | PowerShell and other shells of this computer |
 | `src/view.rs` | drawing the terminal, keys and mouse |
 | `src/app.rs` | window, list of sessions, dialogs, settings |
 | `src/look.rs` | looks: colors, glass, icons, buttons |

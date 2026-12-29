@@ -14,11 +14,15 @@ fn main() -> eframe::Result {
         clipboard_shortcuts: false,
         ..Default::default()
     };
+    // A window for shells with administrator rights, opened by another one.
+    let mut args = std::env::args().skip(1);
+    let admin = (args.next().as_deref() == Some(winminal::local::ADMIN)).then(|| args.next().unwrap_or_default());
+    let title = if winminal::local::elevated() { "Winminal (Administrator)" } else { "Winminal" };
     let handle = rt.handle().clone();
     // Starting takes much more memory than running, mostly in the graphics driver.
     handle.spawn(async {
         tokio::time::sleep(std::time::Duration::from_secs(10)).await;
         winminal::look::release_memory();
     });
-    eframe::run_native("Winminal", options, Box::new(|cc| Ok(Box::new(winminal::app::App::new(cc, handle)))))
+    eframe::run_native(title, options, Box::new(|cc| Ok(Box::new(winminal::app::App::new(cc, handle, admin)))))
 }

@@ -366,6 +366,9 @@ fn copy_text(s: &Session) {
 }
 
 fn copy_as_file(s: &Session) {
+    if s.local {
+        return copy_text(s);
+    }
     let text = selected(&s.term.lock());
     if let Some(t) = text {
         s.send(Cmd::CopyRemote(t));
@@ -551,12 +554,14 @@ fn menu(s: &Session, st: &mut ViewState, resp: &egui::Response) {
             Some(n) => format!("Copy file “{n}”"),
             None => "Copy file".into(),
         };
-        if button(ui, open && name.is_some(), label, "Ctrl+Shift+C") {
+        if !s.local && button(ui, open && name.is_some(), label, "Ctrl+Shift+C") {
             copy_as_file(s);
         }
         ui.separator();
         let label = match st.menu_files.as_slice() {
             [] => "Paste".to_owned(),
+            [_] if s.local => "Paste the path of the file".to_owned(),
+            f if s.local => format!("Paste paths of {} files", f.len()),
             [f] => format!("Paste file “{}”", f.file_name().unwrap_or_default().to_string_lossy()),
             f => format!("Paste {} files", f.len()),
         };

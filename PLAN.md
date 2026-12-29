@@ -30,6 +30,12 @@ Every step ends with tests and its own commit.
 - [ ] On Windows: the new icon
 - [ ] Fix what is found
 
+## Local sessions
+
+- [x] PowerShell (all installed versions), Command Prompt, WSL
+- [x] Administrator rights in a separate window
+- [ ] On Windows: check all of this
+
 ## Stage 3. Port forwarding
 
 - [ ] Local (`-L`), remote (`-R`), dynamic SOCKS (`-D`)

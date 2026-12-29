@@ -5,6 +5,7 @@ pub mod dpi;
 pub mod files;
 pub mod import;
 pub mod load;
+pub mod local;
 pub mod look;
 pub mod session;
 pub mod ssh;

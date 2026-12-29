@@ -19,7 +19,7 @@ type Values = HashMap<String, String>;
 pub fn find() -> Vec<Found> {
     let mut list = vec![];
     for (from, key) in [(PUTTY, r"Software\SimonTatham\PuTTY\Sessions"), (WINSCP, r"Software\Martin Prikryl\WinSCP 2\Sessions")] {
-        list.extend(registry(key).iter().filter_map(|(name, v)| convert(from, name, v)));
+        list.extend(registry(key, &VALUES).iter().filter_map(|(name, v)| convert(from, name, v)));
     }
     // WinSCP can keep its settings in a file instead.
     let folders = [("APPDATA", ""), ("LOCALAPPDATA", r"Programs\WinSCP"), ("ProgramFiles(x86)", "WinSCP"), ("ProgramFiles", "WinSCP")];
@@ -152,13 +152,13 @@ fn system_text(b: &[u8]) -> String {
 }
 
 #[cfg(not(windows))]
-fn registry(_: &str) -> Vec<(String, Values)> {
+pub fn registry(_: &str, _: &[&str]) -> Vec<(String, Values)> {
     vec![]
 }
 
-/// The subkeys of a key of the current user, with the values we know.
+/// The subkeys of a key of the current user, with the wanted values.
 #[cfg(windows)]
-fn registry(path: &str) -> Vec<(String, Values)> {
+pub fn registry(path: &str, wanted: &[&str]) -> Vec<(String, Values)> {
     use windows_sys::Win32::System::Registry::*;
     let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
     let mut list = vec![];
@@ -176,7 +176,7 @@ fn registry(path: &str) -> Vec<(String, Values)> {
                 break;
             }
             let mut values = Values::new();
-            for v in VALUES {
+            for v in wanted {
                 let mut kind = 0;
                 let mut data = [0u16; 2048];
                 let mut size = size_of_val(&data) as u32;
@@ -190,7 +190,7 @@ fn registry(path: &str) -> Vec<(String, Values)> {
                     let end = data.iter().position(|c| *c == 0).unwrap_or(data.len());
                     String::from_utf16_lossy(&data[..end])
                 };
-                values.insert(v.into(), text);
+                values.insert(v.to_string(), text);
             }
             list.push((String::from_utf16_lossy(&name[..len as usize]), values));
         }

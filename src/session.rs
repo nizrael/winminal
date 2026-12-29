@@ -1,5 +1,7 @@
-//! One tab: the terminal state and the background task that feeds it.
+//! One tab: the terminal state and the background task that feeds it, from a
+//! server or from a shell of this computer.
 use crate::files::{self, Progress};
+use crate::local::{Console, Shell};
 use crate::ssh::{Ask, Connection, Profile, Result};
 use crate::stats::{self, Stats};
 use crate::{clip, view};
@@ -81,7 +83,26 @@ impl EventListener for Proxy {
     }
 }
 
+pub enum Target {
+    Server(Profile),
+    Local(Shell),
+}
+
+impl From<Profile> for Target {
+    fn from(p: Profile) -> Self {
+        Self::Server(p)
+    }
+}
+
+impl From<Shell> for Target {
+    fn from(s: Shell) -> Self {
+        Self::Local(s)
+    }
+}
+
 pub struct Session {
+    /// A shell of this computer.
+    pub local: bool,
     pub term: Arc<FairMutex<Term<Proxy>>>,
     pub shared: Arc<Mutex<Shared>>,
     pub size: Arc<Mutex<WindowSize>>,
@@ -90,7 +111,9 @@ pub struct Session {
 }
 
 impl Session {
-    pub fn start(rt: &tokio::runtime::Handle, profile: Profile, scrollback: usize, theme: usize, wake: Wake) -> Self {
+    pub fn start(rt: &tokio::runtime::Handle, target: impl Into<Target>, scrollback: usize, theme: usize, wake: Wake) -> Self {
+        let target = target.into();
+        let local = matches!(target, Target::Local(_));
         let (tx, rx) = mpsc::unbounded_channel();
         let shared = Arc::new(Mutex::new(Shared {
             status: Status::Connecting,
@@ -99,7 +122,7 @@ impl Session {
             replace: VecDeque::new(),
             transfers: vec![],
             notice: None,
-            load: Load::Waiting,
+            load: if local { Load::Unknown } else { Load::Waiting },
         }));
         let size = Arc::new(Mutex::new(WindowSize { num_lines: 24, num_cols: 80, cell_width: 8, cell_height: 16 }));
         let proxy = Proxy { tx: tx.downgrade(), shared: shared.clone(), size: size.clone(), theme };
@@ -107,17 +130,21 @@ impl Session {
         let config = Config { scrolling_history: scrollback, osc52: Osc52::Disabled, ..Default::default() };
         let term = Arc::new(FairMutex::new(Term::new(config, &TermSize::new(80, 24), proxy)));
         let (watched, watch_rx) = watch::channel(false);
-        let task = Task { watched: watch_rx, profile, term: term.clone(), shared: shared.clone(), size: size.clone(), wake: wake.clone() };
+        let task = Task { watched: watch_rx, term: term.clone(), shared: shared.clone(), size: size.clone(), wake: wake.clone() };
         rt.spawn(async move {
             let shared = task.shared.clone();
-            let why = match task.run(rx).await {
-                Ok(()) => "Connection closed".to_owned(),
+            let (result, end) = match target {
+                Target::Server(p) => (task.run(&p, rx).await, "Connection closed"),
+                Target::Local(s) => (task.run_local(&s, rx).await, "The shell has ended"),
+            };
+            let why = match result {
+                Ok(()) => end.to_owned(),
                 Err(e) => e.to_string(),
             };
             shared.lock().unwrap().status = Status::Closed(why);
             wake();
         });
-        Self { term, shared, size, tx, watched }
+        Self { local, term, shared, size, tx, watched }
     }
 
     /// Whether anyone is looking at the load of the server.
@@ -141,7 +168,6 @@ impl Drop for Windows {
 
 struct Task {
     watched: watch::Receiver<bool>,
-    profile: Profile,
     term: Arc<FairMutex<Term<Proxy>>>,
     shared: Arc<Mutex<Shared>>,
     size: Arc<Mutex<WindowSize>>,
@@ -149,7 +175,51 @@ struct Task {
 }
 
 impl Task {
-    async fn run(self, mut rx: mpsc::UnboundedReceiver<Cmd>) -> Result<()> {
+    async fn run_local(&self, shell: &Shell, mut rx: mpsc::UnboundedReceiver<Cmd>) -> Result<()> {
+        // The window tells the real size at once; starting with it saves the
+        // shell from drawing everything twice.
+        let mut early = vec![];
+        while let Ok(Some(cmd)) = tokio::time::timeout(Duration::from_millis(300), rx.recv()).await {
+            let sized = matches!(cmd, Cmd::Resize(..));
+            early.push(cmd);
+            if sized {
+                break;
+            }
+        }
+        let WindowSize { num_cols, num_lines, .. } = *self.size.lock().unwrap();
+        let mut console = Console::open(shell, num_cols, num_lines)?;
+        self.shared.lock().unwrap().status = Status::Open;
+        (self.wake)();
+        let run = |console: &Console, cmd| match cmd {
+            Cmd::Input(b) => console.write(b),
+            Cmd::Resize(c, r) => console.resize(c, r),
+            Cmd::Upload(files) => console.write(shell.quote(&files).into_bytes()),
+            Cmd::CopyRemote(_) => {}
+        };
+        early.into_iter().for_each(|c| run(&console, c));
+        let mut parser = Processor::<StdSyncHandler>::new();
+        loop {
+            tokio::select! {
+                out = console.output.recv() => match out {
+                    Some(b) => {
+                        parser.advance(&mut *self.term.lock(), &b);
+                        (self.wake)();
+                    }
+                    None => return Ok(()),
+                },
+                _ = tokio::time::sleep(Duration::from_millis(150)), if parser.sync_bytes_count() > 0 => {
+                    parser.stop_sync(&mut *self.term.lock());
+                    (self.wake)();
+                }
+                cmd = rx.recv() => match cmd {
+                    None => return Ok(()),
+                    Some(c) => run(&console, c),
+                },
+            }
+        }
+    }
+
+    async fn run(&self, profile: &Profile, mut rx: mpsc::UnboundedReceiver<Cmd>) -> Result<()> {
         let (shared, wake) = (self.shared.clone(), self.wake.clone());
         let ask = Arc::new(move |a| {
             let mut s = shared.lock().unwrap();
@@ -161,7 +231,7 @@ impl Task {
             wake();
         });
         let conn = tokio::select! {
-            c = Connection::open(&self.profile, ask) => Arc::new(c?),
+            c = Connection::open(profile, ask) => Arc::new(c?),
             // The tab was closed while connecting.
             _ = async { while !rx.is_closed() || !rx.is_empty() { tokio::time::sleep(Duration::from_millis(200)).await } } => return Ok(()),
         };

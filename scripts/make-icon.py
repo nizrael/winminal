@@ -1,68 +1,46 @@
 #!/usr/bin/env python3
 """Makes assets/winminal.ico from assets/icon.png. Needs Pillow.
 
-Small sizes get a simpler drawing: the same cube with a large prompt, because
-the details of the picture melt into a dark spot there."""
+In small sizes thin bright lines would melt into a dark spot, so they are made
+wider before the picture is scaled down."""
 import io, struct, sys
 from pathlib import Path
-from PIL import Image, ImageChops, ImageDraw, ImageFilter
+from PIL import Image, ImageDraw, ImageEnhance, ImageFilter
 
 assets = Path(__file__).resolve().parent.parent / "assets"
-SMALL, LARGE = [16, 20, 24, 32, 40, 48], [64, 128, 256]
+SIZES = [16, 20, 24, 32, 40, 48, 64, 128, 256]
 
 
-def blend(a, b, k):
-    return tuple(round(x + (y - x) * k) for x, y in zip(a, b))
-
-
-def slope(n, colors):
-    """Colors from the top left to the bottom right corner."""
-    small = Image.new("RGB", (64, 64))
-    for y in range(64):
-        for x in range(64):
-            k = (x + y) / 126 * (len(colors) - 1)
-            i = min(int(k), len(colors) - 2)
-            small.putpixel((x, y), blend(colors[i], colors[i + 1], k - i))
-    return small.resize((n, n), Image.BICUBIC)
-
-
-def simple(size):
-    n = size * 16
-    u = n / 64
-    mask = lambda: Image.new("L", (n, n))
-    at = lambda *p: [(x * u, y * u) for x, y in p]
-
-    def line(m, points, width, value=255):
-        d = ImageDraw.Draw(m)
-        d.line(at(*points), fill=value, width=round(width * u), joint="curve")
-        for x, y in points:
-            d.ellipse([(x - width / 2) * u, (y - width / 2) * u, (x + width / 2) * u, (y + width / 2) * u], fill=value)
-
-    cube = [(32, 3), (58, 17), (58, 47), (32, 61), (6, 47), (6, 17)]
-    # Lines are at least about a pixel wide.
-    edge = max(3.0, 1.15 * 64 / size)
-    shape = mask()
-    ImageDraw.Draw(shape).polygon(at(*cube), fill=255)
-    line(shape, cube + cube[:1], edge)
-    rim = mask()
-    line(rim, cube + cube[:1], edge)
-    out = Image.new("RGB", (n, n))
-    out.paste(slope(n, [(36, 82, 92), (24, 34, 58), (62, 36, 88)]))
-    out.paste(slope(n, [(92, 214, 214), (110, 130, 200), (176, 96, 220)]), mask=rim)
-    prompt = mask()
-    wide = max(6.4, 1.9 * 64 / size)
-    line(prompt, [(18, 21), (30, 32), (18, 43)], wide)
-    line(prompt, [(34, 44), (46, 44)], wide)
-    glow = prompt.filter(ImageFilter.GaussianBlur(3 * u)).point(lambda v: v // 2)
-    ink = slope(n, [(110, 250, 240), (150, 215, 255), (226, 140, 255)])
-    out.paste(ink, mask=ImageChops.multiply(glow, shape))
-    out.paste(ink, mask=prompt)
-    out.putalpha(shape)
-    return out.resize((size, size), Image.LANCZOS)
+def scaled(picture, size):
+    if size > 64:
+        return picture.resize((size, size), Image.LANCZOS)
+    if size <= 24:
+        big = picture.resize((size * 8, size * 8), Image.LANCZOS)
+        color = big.convert("RGB")
+        color = Image.blend(color, color.filter(ImageFilter.MaxFilter(5)), 0.65)
+        # Darker sides, so that the edges stand out.
+        color = ImageEnhance.Color(color.point(lambda v: round(255 * (v / 255) ** 1.35))).enhance(1.2)
+        color.putalpha(big.getchannel("A").point(lambda v: max(0, min(255, (v - 110) * 255 // 110))))
+        small = color.resize((size, size), Image.LANCZOS)
+        out = ImageEnhance.Sharpness(small.convert("RGB")).enhance(1.6)
+        out.putalpha(small.getchannel("A"))
+        return out
+    # Four times the final size: the filters work on whole pixels.
+    big = picture.resize((size * 4, size * 4), Image.LANCZOS)
+    alpha = big.getchannel("A")
+    # The edge without the glow, which only blurs a small icon.
+    alpha = alpha.point(lambda v: max(0, min(255, (v - 110) * 255 // 110)))
+    color = big.convert("RGB")
+    wide = color.filter(ImageFilter.MaxFilter(3))
+    # The bigger the icon, the closer to the picture.
+    color = Image.blend(color, wide, min(1, 28 / size))
+    color = ImageEnhance.Color(ImageEnhance.Contrast(color).enhance(1.15)).enhance(1.15)
+    color.putalpha(alpha)
+    return color.resize((size, size), Image.LANCZOS)
 
 
 picture = Image.open(assets / "icon.png").convert("RGBA")
-images = [simple(s) for s in SMALL] + [picture.resize((s, s), Image.LANCZOS) for s in LARGE]
+images = [scaled(picture, s) for s in SIZES]
 data = []
 for im in images:
     if im.width < 256:
@@ -89,10 +67,8 @@ if len(sys.argv) > 1:
             sheet.paste(im, (x, y + 8), im)
             x += im.width + 10
         x = 8
-        for im in (images[0], images[2], images[3]):
+        for im in (images[0], images[2], images[3], images[5]):
             big = im.resize((160, 160), Image.NEAREST)
             sheet.paste(big, (x, y + 150), big)
             x += 180
-        big = images[-1].resize((170, 170), Image.LANCZOS)
-        sheet.paste(big, (x, y + 150), big)
     sheet.save(sys.argv[1])

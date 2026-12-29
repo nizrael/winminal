@@ -1,20 +1,23 @@
 //! The window: session icons, the list of connections, dialogs and settings.
 use crate::import::{self, Found};
 use crate::load;
+use crate::local::{self, Kind, Shell};
 use crate::look::{self, BUSY, Card, Clicked, DANGER, Icon, Look, MUTED, OK, SessionIcon, primary, secondary};
-use crate::session::{Load, Session, Status};
+use crate::session::{Load, Session, Status, Target};
 use crate::ssh::{Ask, Profile, Screen};
 use crate::store::{self, Saved, Store};
 use crate::update::{self, State, Updater};
 use crate::view::{self, ViewState};
 use eframe::egui::{self, Key, Margin, RichText, vec2};
 use std::sync::atomic::Ordering::Relaxed;
-use std::sync::Arc;
+use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
 struct Tab {
     id: u64,
+    /// For a shell only its name.
     saved: Saved,
+    shell: Option<Shell>,
     session: Session,
     view: ViewState,
 }
@@ -49,10 +52,17 @@ pub struct App {
     updater: Updater,
     /// Whether the dialog about a new version is open.
     update: bool,
+    shells: Vec<Shell>,
+    elevated: bool,
+    /// A window only for shells, opened with administrator rights by another
+    /// one. It leaves the settings alone, which that one may change meanwhile.
+    only_shells: bool,
+    /// Errors from other threads.
+    errors: (mpsc::Sender<String>, mpsc::Receiver<String>),
 }
 
 impl App {
-    pub fn new(cc: &eframe::CreationContext<'_>, rt: tokio::runtime::Handle) -> Self {
+    pub fn new(cc: &eframe::CreationContext<'_>, rt: tokio::runtime::Handle, admin: Option<String>) -> Self {
         let (mut store, error) = match Store::load() {
             Ok(s) => (s, None),
             Err(e) => (Store::default(), Some(format!("Can't read the settings file, so changes won't be saved: {e}"))),
@@ -62,12 +72,19 @@ impl App {
         let look = Look::new(cc);
         look.set_transparent(store.settings.transparency > 0);
         let ctx = cc.egui_ctx.clone();
-        let updater = Updater::new(rt.clone(), store.settings.check_updates, Arc::new(move || ctx.request_repaint()));
-        Self {
+        let updater = Updater::new(rt.clone(), store.settings.check_updates && admin.is_none(), Arc::new(move || ctx.request_repaint()));
+        let mut app = Self {
             look,
-            rt, store, broken: error.is_some(), tabs: vec![], active: None, next_id: 0, quick: String::new(), quick_port: "22".into(),
+            rt, store, broken: error.is_some() || admin.is_some(), tabs: vec![], active: None, next_id: 0, quick: String::new(), quick_port: "22".into(),
             editor: None, delete: None, settings: false, import: None, answers: vec![], error, hidden: false, updater, update: false,
+            shells: local::find(), elevated: local::elevated(), only_shells: admin.is_some(), errors: mpsc::channel(),
+        };
+        if let Some(name) = admin
+            && let Some(s) = app.shells.iter().find(|s| s.name == name).cloned()
+        {
+            app.open_shell(&cc.egui_ctx, s);
         }
+        app
     }
 
     fn save(&mut self) {
@@ -92,15 +109,39 @@ impl App {
             compress: c.compressed(),
             known_hosts: store::dir().join("known_hosts"),
         };
-        let ctx = ctx.clone();
-        Session::start(&self.rt, profile, set.scrollback, set.theme, Arc::new(move || ctx.request_repaint()))
+        self.run(ctx, profile)
+    }
+
+    fn run(&self, ctx: &egui::Context, target: impl Into<Target>) -> Session {
+        let (ctx, set) = (ctx.clone(), &self.store.settings);
+        Session::start(&self.rt, target, set.scrollback, set.theme, Arc::new(move || ctx.request_repaint()))
+    }
+
+    fn open_shell(&mut self, ctx: &egui::Context, s: Shell) {
+        let session = self.run(ctx, s.clone());
+        self.add_tab(Saved { name: s.name.clone(), ..Default::default() }, Some(s), session);
+    }
+
+    fn open_as_admin(&self, ctx: &egui::Context, name: String) {
+        let (errors, ctx) = (self.errors.0.clone(), ctx.clone());
+        // Waits for the answer to the question of Windows.
+        std::thread::spawn(move || {
+            if let Err(e) = local::open_as_admin(&name) {
+                let _ = errors.send(e.to_string());
+                ctx.request_repaint();
+            }
+        });
     }
 
     fn connect(&mut self, ctx: &egui::Context, c: Saved) {
         let session = self.start(ctx, &c);
+        self.add_tab(c, None, session);
+    }
+
+    fn add_tab(&mut self, saved: Saved, shell: Option<Shell>, session: Session) {
         self.next_id += 1;
         self.active = Some(self.next_id);
-        self.tabs.push(Tab { id: self.next_id, saved: c, session, view: Default::default() });
+        self.tabs.push(Tab { id: self.next_id, saved, shell, session, view: Default::default() });
     }
 
     fn close(&mut self, id: u64) {
@@ -125,8 +166,10 @@ impl App {
     fn side_bar(&mut self, ui: &mut egui::Ui) {
         let mut close = None;
         ui.spacing_mut().item_spacing.y = 6.0;
-        if look::icon_button(ui, Icon::Home, self.active.is_none(), "Connections") {
+        if look::icon_button(ui, Icon::Home, self.active.is_none(), if self.only_shells { "Shells" } else { "Connections" }) {
             self.active = None;
+            // Something may have been installed meanwhile.
+            self.shells = local::find();
         }
         ui.add_space(4.0);
         let news = matches!(self.updater.state(), State::Found(_) | State::Loading(..) | State::Failed(..));
@@ -138,14 +181,14 @@ impl App {
                     let s = t.session.shared.lock().unwrap();
                     let (dot, state) = match &s.status {
                         Status::Connecting => (BUSY, "Connecting"),
-                        Status::Open if s.title.is_empty() => (OK, "Connected"),
+                        Status::Open if s.title.is_empty() => (OK, if t.shell.is_some() { "Running" } else { "Connected" }),
                         Status::Open => (OK, s.title.as_str()),
                         Status::Closed(why) => (DANGER, why.as_str()),
                     };
                     let icon = SessionIcon {
                         title: t.saved.title(),
                         number: 1 + self.tabs[..i].iter().filter(|o| o.saved.title() == t.saved.title()).count(),
-                        address: &t.saved.address(),
+                        address: &t.shell.as_ref().map_or_else(|| t.saved.address(), |s| s.program.display().to_string()),
                         state,
                         dot,
                         active: self.active == Some(t.id),
@@ -160,7 +203,7 @@ impl App {
         if news && look::icon_button(ui, Icon::Update, self.update, "New version") {
             self.update = true;
         }
-        if look::icon_button(ui, Icon::Sliders, self.settings, "Settings") {
+        if !self.only_shells && look::icon_button(ui, Icon::Sliders, self.settings, "Settings") {
             self.settings = true;
         }
         if let Some(id) = close {
@@ -173,6 +216,11 @@ impl App {
         let width = ui.available_width().min(680.0);
         ui.add_space(24.0);
         ui.vertical_centered(|ui| ui.allocate_ui(vec2(width, ui.available_height()), |ui| ui.vertical(|ui| {
+            if self.only_shells {
+                ui.label(RichText::new("Shells with administrator rights").size(26.0).strong());
+                ui.add_space(12.0);
+                return self.shell_list(ui);
+            }
             ui.label(RichText::new("Connections").size(26.0).strong());
             ui.add_space(12.0);
             ui.horizontal(|ui| {
@@ -203,7 +251,11 @@ impl App {
                     self.edit(None, value);
                 }
             });
-            ui.add_space(18.0);
+            if !self.shells.is_empty() {
+                ui.add_space(14.0);
+                self.shell_list(ui);
+            }
+            ui.add_space(14.0);
             let q = self.quick.trim().to_lowercase();
             let mut action = None;
             egui::ScrollArea::vertical().show(ui, |ui| {
@@ -228,6 +280,35 @@ impl App {
                 None => {}
             }
         })));
+    }
+
+    /// Buttons for the shells of this computer.
+    fn shell_list(&mut self, ui: &mut egui::Ui) {
+        let (mut open, mut admin) = (None, None);
+        ui.horizontal_wrapped(|ui| {
+            for s in &self.shells {
+                let path = s.program.display().to_string();
+                // Both buttons stay on one line.
+                ui.allocate_ui_with_layout(vec2(0.0, 32.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 2.0;
+                    if ui.add(egui::Button::new(&s.name).min_size(vec2(0.0, 32.0))).on_hover_text(path).clicked() {
+                        open = Some(s.clone());
+                    }
+                    if !self.elevated && s.kind != Kind::Wsl {
+                        let b = egui::Button::new(RichText::new("Admin").color(MUTED).size(12.5)).min_size(vec2(0.0, 32.0));
+                        if ui.add(b).on_hover_text(format!("{} with administrator rights, in a window of its own", s.name)).clicked() {
+                            admin = Some(s.name.clone());
+                        }
+                    }
+                });
+            }
+        });
+        if let Some(s) = open {
+            self.open_shell(ui.ctx(), s);
+        }
+        if let Some(name) = admin {
+            self.open_as_admin(ui.ctx(), name);
+        }
     }
 
     fn edit(&mut self, index: Option<usize>, value: Saved) {
@@ -601,7 +682,7 @@ impl App {
             if let Status::Closed(why) = &s.status {
                 ui.horizontal(|ui| {
                     ui.colored_label(DANGER, why);
-                    reconnect = ui.button("Reconnect").clicked();
+                    reconnect = ui.button(if t.shell.is_some() { "Start again" } else { "Reconnect" }).clicked();
                 });
             }
             let mut running = false;
@@ -637,8 +718,11 @@ impl App {
             self.error = None;
         }
         if reconnect {
-            let (id, saved) = self.active_tab().map(|t| (t.id, t.saved.clone())).unwrap();
-            let session = self.start(ui.ctx(), &saved);
+            let (id, saved, shell) = self.active_tab().map(|t| (t.id, t.saved.clone(), t.shell.clone())).unwrap();
+            let session = match shell {
+                Some(s) => self.run(ui.ctx(), s),
+                None => self.start(ui.ctx(), &saved),
+            };
             let tab = self.tabs.iter_mut().find(|t| t.id == id).unwrap();
             tab.session = session;
             tab.view = Default::default();
@@ -683,6 +767,9 @@ impl eframe::App for App {
 
     /// Also runs while the window is minimized, unlike `ui`.
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if let Ok(e) = self.errors.1.try_recv() {
+            self.error = Some(e);
+        }
         let hidden = ctx.input(|i| i.viewport().minimized == Some(true));
         for t in &self.tabs {
             t.session.watch(self.store.settings.server_load && !hidden && self.active == Some(t.id));
