@@ -7,8 +7,10 @@
 //! dragged the scaling stays as it is, and is changed once on release.
 //!
 //! That happens only after Windows is done with the drag, and never while the
-//! window is minimized: the taskbar keeps track of the screen of each window,
-//! and gets confused by windows that move by themselves meanwhile.
+//! window is minimized.
+//!
+//! The taskbar sometimes doesn't notice that the window is on another screen, and
+//! the window then gets minimized to the wrong one. So its button is made anew.
 use std::cell::Cell;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::*;
@@ -23,6 +25,8 @@ struct State {
     dragging: bool,
     /// The scaling to switch to later, and the window size at that time.
     pending: Option<(u32, i32, i32)>,
+    /// The screen on which the taskbar shows the window.
+    screen: isize,
     /// Where the window has to go while winit handles a change. By itself winit
     /// computes another place than the one from Windows.
     target: Option<RECT>,
@@ -30,9 +34,12 @@ struct State {
 
 /// Sent to ourselves to switch to the pending scaling.
 const SWITCH: u32 = WM_APP + 0x57;
+/// Timer after which the taskbar is told about another screen. The taskbar hears
+/// of the move on its own first, and has to be done with that.
+const TELL: usize = 0x57;
 
 thread_local!(static STATE: Cell<State> = const {
-    Cell::new(State { winit: None, dpi: 96, dragging: false, pending: None, target: None })
+    Cell::new(State { winit: None, dpi: 96, dragging: false, pending: None, screen: 0, target: None })
 });
 
 fn update(f: impl FnOnce(&mut State)) {
@@ -45,7 +52,7 @@ fn update(f: impl FnOnce(&mut State)) {
 pub fn follow_windows(window: HWND) {
     unsafe {
         let winit: WNDPROC = std::mem::transmute(GetWindowLongPtrW(window, GWLP_WNDPROC));
-        update(|s| (s.winit, s.dpi) = (winit, GetDpiForWindow(window)));
+        update(|s| (s.winit, s.dpi, s.screen) = (winit, GetDpiForWindow(window), screen_of(window)));
         SetWindowLongPtrW(window, GWLP_WNDPROC, procedure as *const () as isize);
     }
 }
@@ -60,6 +67,7 @@ unsafe extern "system" fn procedure(window: HWND, msg: u32, w: WPARAM, l: LPARAM
             WM_EXITSIZEMOVE => {
                 let r = CallWindowProcW(winit, window, msg, w, l);
                 update(|s| s.dragging = false);
+                notice_screen(window);
                 if STATE.get().pending.is_some() {
                     PostMessageW(window, SWITCH, 0, 0);
                 }
@@ -89,6 +97,17 @@ unsafe extern "system" fn procedure(window: HWND, msg: u32, w: WPARAM, l: LPARAM
                 }
                 // Windows places maximized windows itself.
                 return change(window, dpi, *(l as *const RECT), IsZoomed(window) == 0);
+            }
+            // Moved by keys or by another program.
+            WM_WINDOWPOSCHANGED if !STATE.get().dragging => notice_screen(window),
+            WM_TIMER if w == TELL => {
+                KillTimer(window, TELL);
+                let screen = screen_of(window);
+                if !STATE.get().dragging && IsIconic(window) == 0 && screen != STATE.get().screen {
+                    update(|s| s.screen = screen);
+                    renew_button(window);
+                }
+                return 0;
             }
             WM_WINDOWPOSCHANGING => {
                 let pos = &mut *(l as *mut WINDOWPOS);
@@ -151,6 +170,8 @@ fn log(window: HWND, msg: u32, w: WPARAM, l: LPARAM) {
         WM_SYSCOMMAND => "command",
         WM_ACTIVATE => "activate",
         SWITCH => "switch",
+        WM_TIMER if w == TELL => "tell-taskbar",
+        WM_MOVE if !STATE.get().dragging => "move",
         _ => return,
     };
     let show = |r: &RECT| format!("{},{} {}x{}", r.left, r.top, r.right - r.left, r.bottom - r.top);
@@ -172,6 +193,55 @@ fn log(window: HWND, msg: u32, w: WPARAM, l: LPARAM) {
         );
         let file = std::fs::OpenOptions::new().create(true).append(true).open(crate::store::dir().join("window.log"));
         let _ = file.and_then(|mut f| f.write_all(line.as_bytes()));
+    }
+}
+
+fn screen_of(window: HWND) -> isize {
+    unsafe { MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST) as isize }
+}
+
+/// (Re)starts the timer when the window is on another screen than before.
+fn notice_screen(window: HWND) {
+    unsafe {
+        if IsWindowVisible(window) != 0 && IsIconic(window) == 0 && screen_of(window) != STATE.get().screen {
+            SetTimer(window, TELL, 300, None);
+        }
+    }
+}
+
+/// Takes the window off the taskbar and puts it there again.
+fn renew_button(window: HWND) {
+    use std::ffi::c_void;
+    use windows_sys::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
+    use windows_sys::core::{GUID, HRESULT};
+    type Method = unsafe extern "system" fn(*mut c_void, HWND) -> HRESULT;
+    /// ITaskbarList
+    #[repr(C)]
+    struct Methods {
+        query_interface: usize,
+        add_ref: usize,
+        release: unsafe extern "system" fn(*mut c_void) -> u32,
+        init: unsafe extern "system" fn(*mut c_void) -> HRESULT,
+        add: Method,
+        delete: Method,
+        activate: Method,
+    }
+    const CLASS: GUID = GUID::from_u128(0x56fdf344_fd6d_11d0_958a_006097c9a090);
+    const INTERFACE: GUID = GUID::from_u128(0x56fdf342_fd6d_11d0_958a_006097c9a090);
+    unsafe {
+        let mut list: *mut c_void = std::ptr::null_mut();
+        if CoCreateInstance(&CLASS, std::ptr::null_mut(), CLSCTX_INPROC_SERVER, &INTERFACE, &mut list) < 0 || list.is_null() {
+            return;
+        }
+        let m = &**(list as *mut *const Methods);
+        if (m.init)(list) >= 0 {
+            (m.delete)(list, window);
+            (m.add)(list, window);
+            if GetForegroundWindow() == window {
+                (m.activate)(list, window);
+            }
+        }
+        (m.release)(list);
     }
 }
 
