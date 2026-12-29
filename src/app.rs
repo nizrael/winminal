@@ -1,4 +1,5 @@
 //! The window: session icons, the list of connections, dialogs and settings.
+use crate::forward::{self, Rule};
 use crate::import::{self, Found};
 use crate::load;
 use crate::local::{self, Kind, Shell};
@@ -28,6 +29,8 @@ struct Editor {
     value: Saved,
     password: String,
     port: String,
+    /// The page with forwarded ports is open.
+    ports: bool,
 }
 
 pub struct App {
@@ -116,6 +119,7 @@ impl App {
             use_agent: c.use_agent,
             x11: c.x11.then_some(if set.x11_own { Screen::Own(set.x11_display) } else { Screen::BuiltIn }),
             compress: c.compressed(),
+            forwards: c.forwards.clone(),
             known_hosts: store::dir().join("known_hosts"),
         };
         self.run(ctx, profile)
@@ -363,11 +367,19 @@ impl App {
     }
 
     fn edit(&mut self, index: Option<usize>, value: Saved) {
-        self.editor = Some(Editor { index, port: value.port.to_string(), password: String::new(), value });
+        self.editor = Some(Editor { index, port: value.port.to_string(), password: String::new(), ports: false, value });
     }
 
     fn editor_dialog(&mut self, ctx: &egui::Context) {
         let Some(e) = &mut self.editor else { return };
+        if e.ports {
+            if ports_page(&self.look, ctx, &mut e.value.forwards) {
+                e.ports = false;
+                e.value.forwards.retain(|r| !r.is_empty());
+            }
+            return;
+        }
+        let wrong = forward::problem(&e.value.forwards);
         let (mut save, mut cancel) = (false, false);
         let r = self.look.modal(ctx, "editor", if e.index.is_some() { "Edit connection" } else { "New connection" }, |ui| {
             let field = |ui: &mut egui::Ui, label: &str, v: &mut String, hint: &str, secret: bool| {
@@ -384,6 +396,14 @@ impl App {
                 field(ui, "Password", &mut e.password, hint, true);
                 field(ui, "Key file", &mut e.value.key_file, "OpenSSH or .ppk", false);
                 field(ui, "Certificate", &mut e.value.cert_file, "found next to the key by default", false);
+                ui.label(RichText::new("Ports").color(pal().muted));
+                let text = match (&wrong, e.value.forwards.len()) {
+                    (Some(_), _) => RichText::new("Correct the forwarding…").color(pal().danger),
+                    (_, 0) => "Forward…".into(),
+                    (_, n) => format!("{n} forwarded…").into(),
+                };
+                e.ports = ui.button(text).clicked();
+                ui.end_row();
             });
             ui.add_space(6.0);
             if e.value.secret.is_some() && ui.button("Remove saved password").clicked() {
@@ -396,7 +416,7 @@ impl App {
                 e.value.compress = Some(compress);
             }
             ui.add_space(12.0);
-            let ok = !e.value.host.trim().is_empty() && e.port.trim().parse::<u16>().is_ok_and(|p| p > 0);
+            let ok = !e.value.host.trim().is_empty() && e.port.trim().parse::<u16>().is_ok_and(|p| p > 0) && wrong.is_none();
             ui.horizontal(|ui| {
                 save = ui.add_enabled(ok, primary("Save")).clicked();
                 cancel = ui.add(secondary("Cancel")).clicked();
@@ -414,12 +434,30 @@ impl App {
                 }
             }
             match e.index {
-                Some(i) => self.store.connections[i] = e.value,
+                Some(i) => {
+                    let old = std::mem::replace(&mut self.store.connections[i], e.value);
+                    self.follow(&old, i);
+                }
                 None => self.store.connections.push(e.value),
             }
             self.save();
         } else if cancel || r {
             self.editor = None;
+        }
+    }
+
+    /// Sessions of a changed connection use the new values from the next login
+    /// on, and the new ports right away.
+    fn follow(&mut self, old: &Saved, index: usize) {
+        let new = &self.store.connections[index];
+        if !new.same_target(old) {
+            return;
+        }
+        for t in self.tabs.iter_mut().filter(|t| t.shell.is_none() && t.saved.name == old.name && t.saved.same_target(old)) {
+            t.saved = new.clone();
+            t.session.forward(&new.forwards);
+            // Makes `remember` write them again.
+            self.remembered = Default::default();
         }
     }
 
@@ -847,15 +885,17 @@ impl eframe::App for App {
         let gap = look::GAP;
         let bar = look::glass().inner_margin(Margin::symmetric(0, 8)).outer_margin(Margin { right: 0, ..Margin::same(gap) });
         egui::Panel::left("sessions").frame(bar).exact_size(78.0).resizable(false).show_separator_line(false).show(ui, |ui| self.side_bar(ui));
-        if self.store.settings.server_load && let Some(t) = self.active_tab() {
+        if let Some(t) = self.active_tab() {
             let s = t.session.shared.lock().unwrap();
             let stats = match &s.load {
                 Load::Known(stats) => Some(&**stats),
                 _ => None,
             };
-            if !matches!(s.load, Load::Unknown) && !matches!(s.status, Status::Closed(_) | Status::Idle) {
+            let ports = t.session.ports.lock().unwrap();
+            let loads = self.store.settings.server_load && !matches!(s.load, Load::Unknown);
+            if (loads || !ports.is_empty()) && !matches!(s.status, Status::Closed(_) | Status::Idle) {
                 let f = look::glass().inner_margin(Margin::symmetric(14, 0)).outer_margin(Margin { top: 0, ..Margin::same(gap) });
-                egui::Panel::bottom("load").frame(f).exact_size(32.0).resizable(false).show_separator_line(false).show(ui, |ui| load::bar(ui, stats));
+                egui::Panel::bottom("load").frame(f).exact_size(32.0).resizable(false).show_separator_line(false).show(ui, |ui| load::bar(ui, loads.then_some(stats), &ports));
             }
         }
         if self.has_status() {
@@ -884,6 +924,57 @@ impl eframe::App for App {
             ctx.request_repaint();
         }
     }
+}
+
+/// The page of the editor with forwarded ports; true when it is done.
+fn ports_page(look: &Look, ctx: &egui::Context, rules: &mut Vec<Rule>) -> bool {
+    let mut done = false;
+    let left = look.modal(ctx, "ports", "Port forwarding", |ui| {
+        let mut remove = None;
+        if !rules.is_empty() {
+            egui::Grid::new("rules").num_columns(4).spacing([8.0, 8.0]).show(ui, |ui| {
+                for title in ["Direction", "Port", "Connects to"] {
+                    ui.label(RichText::new(title).color(pal().muted));
+                }
+                ui.end_row();
+                for (i, r) in rules.iter_mut().enumerate() {
+                    egui::ComboBox::from_id_salt(i).width(205.0).selected_text(r.kind.name()).show_ui(ui, |ui| {
+                        for k in forward::Kind::ALL {
+                            ui.selectable_value(&mut r.kind, k, k.name());
+                        }
+                    });
+                    let proxy = r.kind == forward::Kind::Dynamic;
+                    let edit = |v, hint, w| egui::TextEdit::singleline(v).hint_text(hint).desired_width(w).margin(Margin::symmetric(8, 6));
+                    ui.add_sized([84.0, 28.0], edit(&mut r.listen, if proxy { "1080" } else { "8080" }, 84.0));
+                    if proxy {
+                        ui.label(RichText::new("any address").color(pal().muted));
+                    } else {
+                        ui.add_sized([170.0, 28.0], edit(&mut r.to, "localhost:80", 170.0));
+                    }
+                    if ui.button("Remove").clicked() {
+                        remove = Some(i);
+                    }
+                    ui.end_row();
+                }
+            });
+            ui.add_space(6.0);
+        }
+        if let Some(i) = remove {
+            rules.remove(i);
+        }
+        if ui.button("Add a port").clicked() {
+            rules.push(Rule::default());
+        }
+        ui.add_space(6.0);
+        ui.label(RichText::new("This computer to server: the port opens here, the server makes the connection.\nServer to this computer: the port opens on the server, this computer connects.\nOnly the computer with the port can use it. Type *:8080 to let others in.").color(pal().muted).size(12.0));
+        let wrong = forward::problem(rules);
+        if let Some(w) = &wrong {
+            ui.colored_label(pal().danger, w);
+        }
+        ui.add_space(12.0);
+        ui.horizontal(|ui| done = ui.add_enabled(wrong.is_none(), primary("Done")).clicked());
+    });
+    done || left
 }
 
 /// What is typed on the start page, as a base for a new saved connection.

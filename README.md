@@ -36,8 +36,15 @@ installs them only when you ask. The digital signature of every update is checke
   (OpenSSH, Pageant) and keyboard-interactive.
 - The server's key is checked, with a warning if it has changed.
 - Passwords are encrypted by Windows (DPAPI) for the current user.
-- Import of connections from PuTTY and WinSCP (without passwords): Settings → Import.
+- Import of connections from PuTTY (with forwarded ports) and WinSCP, without passwords: Settings → Import.
 - Optional compression of the traffic, on by default for connections that show windows of Linux programs.
+
+**Port forwarding**
+- A port of this computer to the server's side (`ssh -L`), a port of the server to this computer (`-R`),
+  and a SOCKS proxy (`-D`, versions 4, 4a and 5). Set up in the connection: Edit → Ports.
+- Changes apply to open sessions right away. The strip below the terminal shows the ports, with details on hover.
+- Only the computer with the port can use it, unless you write `*:8080` instead of `8080`.
+- A port that is taken is tried again every 10 seconds. All ports close together with the session.
 
 **Sessions**
 - Icons on the left, any number of sessions in one window.
@@ -104,6 +111,7 @@ scripts/test.sh --screen /tmp/shots # also takes screenshots of the window
 | File | What it does |
 |---|---|
 | `src/ssh.rs` | connection, login, X11, current folder on the server |
+| `src/forward.rs` | port forwarding and the SOCKS proxy |
 | `src/files.rs` | transfer of files and folders over SFTP |
 | `src/clip.rs` | clipboard, files for Explorer |
 | `src/session.rs` | background work of one session |
@@ -112,7 +120,7 @@ scripts/test.sh --screen /tmp/shots # also takes screenshots of the window
 | `src/app.rs` | window, list of sessions, dialogs, settings |
 | `src/look.rs` | looks: colors, glass, icons, buttons |
 | `src/stats.rs` | load of the server: polling and parsing |
-| `src/load.rs` | the strip with the load of the server |
+| `src/load.rs` | the strip with the load of the server and the forwarded ports |
 | `src/xserver.rs` | starting the built-in X server |
 | `src/dpi.rs` | moving the window between screens with different scaling |
 | `src/import.rs` | reading connections of PuTTY and WinSCP |

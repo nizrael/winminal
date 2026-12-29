@@ -2,11 +2,13 @@
 use russh::client::{self, AuthResult, KeyboardInteractiveAuthResponse as Kbd, Msg};
 use russh::keys::{self, HashAlg, PrivateKeyWithHashAlg, PublicKeyOrCertificate};
 use russh::{compression, Channel, ChannelMsg, ChannelReadHalf, ChannelWriteHalf};
+use crate::forward::{Incoming, Rule};
+use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::sync::{oneshot, watch};
+use tokio::sync::{mpsc, oneshot, watch};
 
 pub type Error = Box<dyn std::error::Error + Send + Sync>;
 pub type Result<T> = std::result::Result<T, Error>;
@@ -26,6 +28,7 @@ pub struct Profile {
     pub x11: Option<Screen>,
     /// Asks the server to compress the traffic.
     pub compress: bool,
+    pub forwards: Vec<Rule>,
     pub known_hosts: PathBuf,
 }
 
@@ -48,6 +51,9 @@ pub enum Ask {
 }
 pub type Asker = Arc<dyn Fn(Ask) + Send + Sync>;
 
+/// Who takes connections to our ports on the server.
+type Ports = Arc<Mutex<HashMap<u32, mpsc::UnboundedSender<Incoming>>>>;
+
 pub struct Handler {
     host: String,
     port: u16,
@@ -56,6 +62,7 @@ pub struct Handler {
     x11: Option<(Screen, [u8; 16])>,
     /// Turns false when windows of the server must close.
     windows: watch::Receiver<bool>,
+    incoming: Ports,
 }
 
 impl client::Handler for Handler {
@@ -87,6 +94,23 @@ impl client::Handler for Handler {
             keys::known_hosts::learn_known_hosts_path(&self.host, self.port, &key, &self.known_hosts)?;
         }
         Ok(ok)
+    }
+
+    async fn server_channel_open_forwarded_tcpip(
+        &mut self,
+        channel: Channel<Msg>,
+        _address: &str,
+        port: u32,
+        _from: &str,
+        _from_port: u32,
+        reply: client::ChannelOpenHandle,
+        _session: &mut client::Session,
+    ) -> Result<()> {
+        // Dropping `reply` rejects ports nobody has asked for.
+        if let Some(tx) = self.incoming.lock().unwrap().get(&port) {
+            let _ = tx.send((channel, reply));
+        }
+        Ok(())
     }
 
     async fn server_channel_open_x11(
@@ -165,6 +189,7 @@ pub struct Connection {
     pub handle: client::Handle<Handler>,
     x11: Option<[u8; 16]>,
     windows: watch::Sender<bool>,
+    pub(crate) incoming: Ports,
 }
 
 impl Connection {
@@ -181,6 +206,7 @@ impl Connection {
             (d, cookie)
         });
         let (windows, windows_rx) = watch::channel(true);
+        let incoming = Ports::default();
         let handler = Handler {
             host: p.host.clone(),
             port: p.port,
@@ -188,6 +214,7 @@ impl Connection {
             ask: ask.clone(),
             x11,
             windows: windows_rx,
+            incoming: incoming.clone(),
         };
         let tcp = tokio::time::timeout(
             Duration::from_secs(15),
@@ -200,7 +227,7 @@ impl Connection {
         if !authenticate(&mut handle, p, &ask).await? {
             return Err("access denied: no authentication method was accepted".into());
         }
-        Ok(Self { handle, x11: x11.map(|x| x.1), windows })
+        Ok(Self { handle, x11: x11.map(|x| x.1), windows, incoming })
     }
 
     /// Closes windows of the server's programs, which would otherwise keep the

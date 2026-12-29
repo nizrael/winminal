@@ -4,6 +4,7 @@ use std::sync::{Arc, atomic::Ordering::Relaxed};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use winminal::files::*;
+use winminal::forward::{Board, Kind, Rule, State};
 use winminal::ssh::*;
 
 fn temp(name: &str) -> std::path::PathBuf {
@@ -23,6 +24,7 @@ fn profile(name: &str) -> Profile {
         use_agent: false,
         x11: None,
         compress: false,
+        forwards: vec![],
         known_hosts: temp(name).join("known_hosts"),
     }
 }
@@ -290,4 +292,180 @@ async fn tells_when_there_is_no_x_server() {
     input.data_bytes(&b"xdpyinfo\n"[..]).await.unwrap();
     let note = tokio::time::timeout(Duration::from_secs(10), rx.recv()).await.unwrap().unwrap();
     assert!(note.contains("no X server"), "{note}");
+}
+
+fn free_port() -> u16 {
+    std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
+}
+
+fn rule(kind: Kind, listen: impl ToString, to: impl ToString) -> Rule {
+    Rule { kind, listen: listen.to_string(), to: to.to_string() }
+}
+
+struct Ports {
+    c: Arc<Connection>,
+    rules: tokio::sync::watch::Sender<Vec<Rule>>,
+    board: Board,
+    said: Arc<std::sync::Mutex<Vec<(String, bool)>>>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+async fn ports(name: &str, list: Vec<Rule>) -> Ports {
+    let c = Arc::new(Connection::open(&profile(name), accept()).await.unwrap());
+    let (rules, rx) = tokio::sync::watch::channel(list);
+    let (board, said) = (Board::default(), Arc::new(std::sync::Mutex::new(vec![])));
+    let log = said.clone();
+    let say = Arc::new(move |s: &str, on| log.lock().unwrap().push((s.to_owned(), on)));
+    let task = tokio::spawn(winminal::forward::run(c.clone(), rx, board.clone(), say));
+    Ports { c, rules, board, said, task }
+}
+
+impl Ports {
+    /// Waits until every rule is ready or has a problem.
+    async fn settled(&self) -> Vec<State> {
+        for _ in 0..100 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let b = self.board.lock().unwrap();
+            if b.len() == self.rules.borrow().len() && b.iter().all(|r| r.1.ready || r.1.problem.is_some()) {
+                return b.iter().map(|r| r.1.clone()).collect();
+            }
+        }
+        panic!("{:?}", self.board.lock().unwrap());
+    }
+}
+
+/// An echo server on this computer.
+async fn echo() -> u16 {
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = l.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = l.accept().await {
+            tokio::spawn(async move {
+                let (mut r, mut w) = s.split();
+                let _ = tokio::io::copy(&mut r, &mut w).await;
+                let _ = w.shutdown().await;
+            });
+        }
+    });
+    port
+}
+
+/// Sends everything, ends its side, and expects all of it back.
+async fn round_trip(mut s: tokio::net::TcpStream, data: Vec<u8>) {
+    let (mut r, mut w) = s.split();
+    let mut got = vec![];
+    let send = async { w.write_all(&data).await.unwrap(); w.shutdown().await.unwrap() };
+    tokio::time::timeout(Duration::from_secs(20), async { tokio::join!(send, r.read_to_end(&mut got)) }).await.expect("stuck").1.unwrap();
+    assert!(got == data, "sent {}, got {}", data.len(), got.len());
+}
+
+/// Out through a port here to a port of the server that leads back: both
+/// directions at once, many connections, big data, ends of streams.
+#[tokio::test]
+async fn forwards_ports_both_ways() {
+    let (here, there) = (free_port(), free_port());
+    let p = ports("ports", vec![rule(Kind::Remote, there, echo().await), rule(Kind::Local, here, format!("localhost:{there}"))]).await;
+    assert!(p.settled().await.iter().all(|s| s.ready), "{:?}", p.said);
+    // Only the server itself may connect to its port.
+    let list = p.c.exec("cat /proc/net/tcp").await.unwrap();
+    assert!(list.contains(&format!("0100007F:{there:04X}")) && !list.contains(&format!("00000000:{there:04X}")));
+
+    // One that nobody reads must not stop the others.
+    let mut stuck = tokio::net::TcpStream::connect(("127.0.0.1", here)).await.unwrap();
+    let junk = vec![1u8; 1 << 20];
+    let _ = tokio::time::timeout(Duration::from_secs(2), async { loop { stuck.write_all(&junk).await.unwrap() } }).await;
+
+    let big: Vec<u8> = (0..20_000_000u32).map(|i| (i.wrapping_mul(2654435761) >> 24) as u8).collect();
+    let t = std::time::Instant::now();
+    round_trip(tokio::net::TcpStream::connect(("127.0.0.1", here)).await.unwrap(), big).await;
+    println!("forwarded twice there and back {:.0} MB/s", 20.0 / t.elapsed().as_secs_f64());
+    let many = (0..50u8).map(|i| tokio::spawn(async move {
+        round_trip(tokio::net::TcpStream::connect(("127.0.0.1", here)).await.unwrap(), vec![i; 10_000]).await
+    }));
+    for m in many.collect::<Vec<_>>() { m.await.unwrap(); }
+    assert!(p.said.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn ports_change_and_stop_with_the_session() {
+    let (here, there) = (free_port(), free_port());
+    let local = rule(Kind::Local, here, 22);
+    let p = ports("ports2", vec![local.clone(), rule(Kind::Remote, there, 1)]).await;
+    assert!(p.settled().await.iter().all(|s| s.ready), "{:?}", p.said);
+    let mut greeting = [0; 7];
+    let mut open = tokio::net::TcpStream::connect(("127.0.0.1", here)).await.unwrap();
+    open.read_exact(&mut greeting).await.unwrap();
+    assert_eq!(&greeting, b"SSH-2.0");
+
+    // The same port with another target; the untouched one keeps its connection.
+    let to = echo().await;
+    p.rules.send(vec![local, rule(Kind::Remote, there, to)]).unwrap();
+    assert!(p.settled().await.iter().all(|s| s.ready), "{:?}", p.said);
+    let ask = format!("exec 3<>/dev/tcp/localhost/{there} && echo hi >&3 && head -1 <&3");
+    assert_eq!(p.c.exec(&format!("bash -c '{ask}'")).await.unwrap(), "hi\n");
+    assert_eq!(p.board.lock().unwrap()[0].1.open, 1);
+
+    // The connection stays, for example while files are being copied.
+    p.task.abort();
+    assert!(tokio::time::timeout(Duration::from_secs(5), open.read_to_end(&mut vec![])).await.is_ok());
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(tokio::net::TcpStream::connect(("127.0.0.1", here)).await.is_err());
+    assert_eq!(p.c.exec(&format!("bash -c '{ask}' 2>/dev/null; echo $?")).await.unwrap(), "1\n");
+}
+
+#[tokio::test]
+async fn tells_about_problems_with_ports() {
+    let taken = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (busy, here, there) = (taken.local_addr().unwrap().port(), free_port(), free_port());
+    let p = ports("ports3", vec![
+        rule(Kind::Local, busy, 22),
+        rule(Kind::Remote, 22, 22),
+        rule(Kind::Local, here, 1),
+        rule(Kind::Remote, there, 1),
+    ]).await;
+    let s = p.settled().await;
+    assert!(s[0].problem.as_ref().unwrap().contains("in use on this computer"), "{s:?}");
+    assert!(s[1].problem.as_ref().unwrap().contains("refused to open port 22"), "{s:?}");
+    assert!(s[2].ready && s[3].ready, "{s:?}");
+    for _ in 0..2 {
+        let mut c = tokio::net::TcpStream::connect(("127.0.0.1", here)).await.unwrap();
+        assert!(tokio::time::timeout(Duration::from_secs(5), c.read_to_end(&mut vec![])).await.is_ok());
+    }
+    p.c.exec(&format!("bash -c 'exec 3<>/dev/tcp/localhost/{there} && head -1 <&3'")).await.unwrap();
+    let said: Vec<String> = p.said.lock().unwrap().iter().map(|s| s.0.clone()).collect();
+    let count = |t: &str| said.iter().filter(|s| s.contains(t)).count();
+    assert_eq!((count("server can't connect to localhost:1"), count("computer can't connect to localhost:1")), (1, 1), "{said:?}");
+    // It is taken as soon as it becomes free.
+    drop(taken);
+    for _ in 0..120 {
+        if p.board.lock().unwrap()[0].1.ready {
+            assert!(p.said.lock().unwrap().iter().any(|s| !s.1 && s.0.contains("in use on this computer")));
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("never tried again");
+}
+
+#[tokio::test]
+async fn curl_goes_through_the_proxy() {
+    let (proxy, there) = (free_port(), free_port());
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let site = l.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = l.accept().await {
+            let _ = s.read(&mut [0; 1000]).await;
+            let _ = s.write_all(b"HTTP/1.0 200 OK\r\n\r\nfrom here").await;
+        }
+    });
+    // The site exists only on the server, where its port leads back here.
+    let p = ports("proxy", vec![rule(Kind::Dynamic, proxy, ""), rule(Kind::Remote, there, site)]).await;
+    assert!(p.settled().await.iter().all(|s| s.ready), "{:?}", p.said);
+    for (scheme, port, code) in [("socks5", there, 0), ("socks5h", there, 0), ("socks4", there, 0), ("socks4a", there, 0), ("socks5h", 1, 97)] {
+        let out = tokio::process::Command::new("curl")
+            .args(["-sS", "--noproxy", "", "-m", "10", "-x", &format!("{scheme}://127.0.0.1:{proxy}"), &format!("http://127.0.0.1:{port}/")])
+            .output().await.unwrap();
+        assert_eq!(out.status.code(), Some(code), "{scheme}: {}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(out.stdout, if code == 0 { &b"from here"[..] } else { b"" }, "{scheme}");
+    }
 }

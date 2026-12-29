@@ -1,6 +1,7 @@
 //! One tab: the terminal state and the background task that feeds it, from a
 //! server or from a shell of this computer.
 use crate::files::{self, Progress};
+use crate::forward::{self, Board, Rule};
 use crate::local::{Console, Shell};
 use crate::ssh::{Ask, Connection, Profile, Result};
 use crate::stats::{self, Stats};
@@ -110,6 +111,9 @@ pub struct Session {
     pub size: Arc<Mutex<WindowSize>>,
     tx: mpsc::UnboundedSender<Cmd>,
     watched: watch::Sender<bool>,
+    /// What the forwarded ports are doing.
+    pub ports: Board,
+    rules: watch::Sender<Vec<Rule>>,
 }
 
 impl Session {
@@ -122,6 +126,9 @@ impl Session {
         let target = target.into();
         let local = matches!(target, Target::Local(_));
         let (me, task, rx) = Self::new(local, Status::Connecting, scrollback, theme, wake.clone());
+        if let Target::Server(p) = &target {
+            me.forward(&p.forwards);
+        }
         rt.spawn(async move {
             let shared = task.shared.clone();
             let (result, end) = match target {
@@ -155,13 +162,20 @@ impl Session {
         let config = Config { scrolling_history: scrollback, osc52: Osc52::Disabled, ..Default::default() };
         let term = Arc::new(FairMutex::new(Term::new(config, &TermSize::new(80, 24), proxy)));
         let (watched, watch_rx) = watch::channel(false);
-        let task = Task { watched: watch_rx, term: term.clone(), shared: shared.clone(), size: size.clone(), wake };
-        (Self { local, term, shared, size, tx, watched }, task, rx)
+        let (rules, rules_rx) = watch::channel(vec![]);
+        let ports = Board::default();
+        let task = Task { rules: rules_rx, ports: ports.clone(), watched: watch_rx, term: term.clone(), shared: shared.clone(), size: size.clone(), wake };
+        (Self { local, term, shared, size, tx, watched, ports, rules }, task, rx)
     }
 
     /// Whether anyone is looking at the load of the server.
     pub fn watch(&self, on: bool) {
         self.watched.send_if_modified(|w| std::mem::replace(w, on) != on);
+    }
+
+    /// Changes the forwarded ports, also of an open session.
+    pub fn forward(&self, rules: &[Rule]) {
+        self.rules.send_replace(rules.to_vec());
     }
 
     pub fn send(&self, cmd: Cmd) {
@@ -179,6 +193,8 @@ impl Drop for Windows {
 }
 
 struct Task {
+    rules: watch::Receiver<Vec<Rule>>,
+    ports: Board,
     watched: watch::Receiver<bool>,
     term: Arc<FairMutex<Term<Proxy>>>,
     shared: Arc<Mutex<Shared>>,
@@ -253,8 +269,19 @@ impl Task {
         self.shared.lock().unwrap().status = Status::Open;
         (self.wake)();
         // Dropped, and so stopped, together with this function.
-        let mut monitor = tokio::task::JoinSet::new();
-        monitor.spawn({
+        let mut helpers = tokio::task::JoinSet::new();
+        let (shared, wake) = (self.shared.clone(), self.wake.clone());
+        let say = Arc::new(move |text: &str, on| {
+            let notice = &mut shared.lock().unwrap().notice;
+            if on {
+                *notice = Some((text.to_owned(), true));
+            } else if notice.as_ref().is_some_and(|n| n.0 == text) {
+                *notice = None;
+            }
+            wake();
+        });
+        helpers.spawn(forward::run(conn.clone(), self.rules.clone(), self.ports.clone(), say));
+        helpers.spawn({
             let (conn, watched, shared, wake) = (conn.clone(), self.watched.clone(), self.shared.clone(), self.wake.clone());
             async move {
                 let set = |load| {

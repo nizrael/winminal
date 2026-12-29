@@ -17,6 +17,7 @@ pub struct Saved {
     pub x11: bool,
     /// Not chosen: only with `x11`, whose windows come as plain pictures.
     pub compress: Option<bool>,
+    pub forwards: Vec<crate::forward::Rule>,
 }
 
 impl Default for Saved {
@@ -32,6 +33,7 @@ impl Default for Saved {
             use_agent: true,
             x11: false,
             compress: None,
+            forwards: vec![],
         }
     }
 }

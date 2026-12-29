@@ -10,8 +10,8 @@ pub struct Found {
 
 const PUTTY: &str = "PuTTY";
 const WINSCP: &str = "WinSCP";
-const VALUES: [&str; 10] =
-    ["HostName", "PortNumber", "UserName", "Protocol", "FSProtocol", "PublicKeyFile", "DetachedCertificate", "TryAgent", "X11Forward", "IsWorkspace"];
+const VALUES: [&str; 11] =
+    ["HostName", "PortNumber", "UserName", "Protocol", "FSProtocol", "PublicKeyFile", "DetachedCertificate", "TryAgent", "X11Forward", "PortForwardings", "IsWorkspace"];
 
 type Values = HashMap<String, String>;
 
@@ -66,6 +66,7 @@ fn convert(from: &'static str, name: &str, v: &Values) -> Option<Found> {
         use_agent: flag("TryAgent", true),
         x11: from == PUTTY && flag("X11Forward", false),
         compress: flag("Compression", false).then_some(true),
+        forwards: if from == PUTTY { crate::forward::from_putty(&get("PortForwardings")) } else { vec![] },
     };
     Some(Found { from, saved })
 }
@@ -210,10 +211,11 @@ mod tests {
     #[test]
     fn converts_putty() {
         let v = values(&[("HostName", "root@10.0.0.5"), ("PortNumber", "2222"), ("Protocol", "ssh"), ("UserName", "ignored"),
-            ("PublicKeyFile", r"C:\keys\100%25.ppk"), ("X11Forward", "1"), ("TryAgent", "0"), ("Compression", "1")]);
+            ("PublicKeyFile", r"C:\keys\100%25.ppk"), ("X11Forward", "1"), ("TryAgent", "0"), ("Compression", "1"), ("PortForwardings", "L8080=db:80,D1080=")]);
         let s = convert(PUTTY, "My%20server", &v).unwrap().saved;
         assert_eq!((s.name.as_str(), s.host.as_str(), s.port, s.user.as_str()), ("My server", "10.0.0.5", 2222, "root"));
         assert_eq!((s.key_file.as_str(), s.x11, s.use_agent, s.compress), (r"C:\keys\100%25.ppk", true, false, Some(true)));
+        assert_eq!(s.forwards.iter().map(|r| r.path()).collect::<Vec<_>>(), ["8080 to db:80", "1080"]);
         assert!(convert(PUTTY, "Default%20Settings", &v).is_none());
         assert!(convert(PUTTY, "x", &values(&[("HostName", "com1"), ("Protocol", "serial")])).is_none());
         assert!(convert(PUTTY, "x", &values(&[("Protocol", "ssh")])).is_none());

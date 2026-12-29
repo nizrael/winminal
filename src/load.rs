@@ -1,32 +1,84 @@
 //! The strip below the terminal that shows the load of the server.
+use crate::forward::{Rule, State};
 use crate::look::pal;
 use crate::stats::{Stats, share};
 use eframe::egui::{self, Align2, Color32, FontId, Rect, RichText, pos2, vec2};
 
-/// `stats` are None until the first report.
-pub fn bar(ui: &mut egui::Ui, stats: Option<&Stats>) {
-    ui.horizontal_centered(|ui| {
-        ui.spacing_mut().item_spacing.x = 18.0;
-        let empty = Stats::default();
-        let s = stats.unwrap_or(&empty);
-        let cpu = s.cpu.first().copied();
-        item(ui, "CPU", cpu, &cpu.map_or("…".into(), percent), |ui| cpu_details(ui, s));
-        if !s.gpus.is_empty() {
-            let max = s.gpus.iter().map(|g| g.load).fold(0.0, f32::max);
-            item(ui, "GPU", Some(max), &percent(max), |ui| gpu_details(ui, s));
+/// `load` is None when it isn't shown, the inner one until the first report.
+pub fn bar(ui: &mut egui::Ui, load: Option<Option<&Stats>>, ports: &[(Rule, State)]) {
+    // The ports get their room first, at the right end.
+    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        if !ports.is_empty() {
+            ports_item(ui, ports);
         }
-        let used = s.total - s.available;
-        let ram = stats.map(|_| share(used, s.total));
-        let text = if ram.is_some() { format!("{} / {}", size(used), size(s.total)) } else { "…".into() };
-        item(ui, "RAM", ram, &text, |ui| memory_details(ui, s));
-        // Small service partitions are only in the details.
-        for d in s.disks.iter().filter(|d| d.mount == "/" || d.total > 2 << 20).take(4) {
-            let name: String = if d.mount.chars().count() > 14 { "…".chars().chain(d.mount.chars().skip(d.mount.chars().count() - 13)).collect() } else { d.mount.clone() };
-            if !item(ui, &name, Some(d.share()), &format!("{} free", size(d.free)), |ui| disk_details(ui, s)) {
-                break;
-            }
+        if let Some(stats) = load {
+            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| load_items(ui, stats));
         }
     });
+}
+
+fn ports_item(ui: &mut egui::Ui, ports: &[(Rule, State)]) {
+    let bad = ports.iter().filter(|p| p.1.problem.is_some()).count();
+    let color = if bad > 0 {
+        pal().danger
+    } else if ports.iter().all(|p| p.1.ready) {
+        pal().ok
+    } else {
+        pal().busy
+    };
+    let lay = |s: String, c| ui.painter().layout_no_wrap(s, FontId::proportional(12.5), c);
+    let name = lay("Ports".into(), pal().muted);
+    let text = lay(if bad > 0 { format!("{bad} of {} with a problem", ports.len()) } else { ports.len().to_string() }, pal().text);
+    let (rect, resp) = ui.allocate_exact_size(vec2(14.0 + name.size().x + 7.0 + text.size().x, ui.available_height()), egui::Sense::hover());
+    let y = rect.center().y;
+    let p = ui.painter();
+    p.circle_filled(pos2(rect.left() + 4.0, y), 4.0, color);
+    let x = rect.left() + 14.0;
+    let next = x + name.size().x + 7.0;
+    p.galley(pos2(x, y - name.size().y / 2.0), name, pal().muted);
+    p.galley(pos2(next, y - text.size().y / 2.0), text, pal().text);
+    tip(&resp, egui::RectAlign::TOP_END, |ui| {
+        table(ui, "Forwarded ports", |ui| {
+            for (rule, s) in ports {
+                let cell = |text: RichText| egui::Label::new(text).wrap_mode(egui::TextWrapMode::Extend);
+                ui.add(cell(RichText::new(rule.kind.name()).color(pal().muted)));
+                ui.add(cell(rule.path().into()));
+                match &s.problem {
+                    Some(_) => ui.colored_label(pal().danger, "problem"),
+                    None if !s.ready => ui.label("opening…"),
+                    None if s.open > 0 => ui.label(format!("{} open", s.open)),
+                    None => ui.label(RichText::new("ready").color(pal().muted)),
+                };
+                ui.end_row();
+            }
+        });
+        for why in ports.iter().filter_map(|p| p.1.problem.as_ref()) {
+            ui.colored_label(pal().danger, why);
+        }
+    });
+}
+
+fn load_items(ui: &mut egui::Ui, stats: Option<&Stats>) {
+    ui.spacing_mut().item_spacing.x = 18.0;
+    let empty = Stats::default();
+    let s = stats.unwrap_or(&empty);
+    let cpu = s.cpu.first().copied();
+    item(ui, "CPU", cpu, &cpu.map_or("…".into(), percent), |ui| cpu_details(ui, s));
+    if !s.gpus.is_empty() {
+        let max = s.gpus.iter().map(|g| g.load).fold(0.0, f32::max);
+        item(ui, "GPU", Some(max), &percent(max), |ui| gpu_details(ui, s));
+    }
+    let used = s.total - s.available;
+    let ram = stats.map(|_| share(used, s.total));
+    let text = if ram.is_some() { format!("{} / {}", size(used), size(s.total)) } else { "…".into() };
+    item(ui, "RAM", ram, &text, |ui| memory_details(ui, s));
+    // Small service partitions are only in the details.
+    for d in s.disks.iter().filter(|d| d.mount == "/" || d.total > 2 << 20).take(4) {
+        let name: String = if d.mount.chars().count() > 14 { "…".chars().chain(d.mount.chars().skip(d.mount.chars().count() - 13)).collect() } else { d.mount.clone() };
+        if !item(ui, &name, Some(d.share()), &format!("{} free", size(d.free)), |ui| disk_details(ui, s)) {
+            break;
+        }
+    }
 }
 
 fn color(share: f32) -> Color32 {
@@ -59,13 +111,18 @@ fn item(ui: &mut egui::Ui, name: &str, share: Option<f32>, text: &str, details: 
     p.galley(pos2(rect.left(), y - name.size().y / 2.0), name, pal().muted);
     gauge(p, Rect::from_min_max(pos2(x, y - 2.5), pos2(x + GAUGE, y + 2.5)), share.unwrap_or(0.0));
     p.galley(pos2(x + GAUGE + 7.0, y - text.size().y / 2.0), text, pal().text);
-    let mut tip = egui::Tooltip::for_enabled(&resp);
-    tip.popup = tip.popup.align(egui::RectAlign::TOP_START);
+    tip(&resp, egui::RectAlign::TOP_START, details);
+    true
+}
+
+/// Details above an item of the strip.
+fn tip(resp: &egui::Response, align: egui::RectAlign, details: impl FnOnce(&mut egui::Ui)) {
+    let mut tip = egui::Tooltip::for_enabled(resp);
+    tip.popup = tip.popup.align(align);
     tip.gap(8.0).width(420.0).show(|ui| {
         ui.spacing_mut().item_spacing.y = 5.0;
         details(ui);
     });
-    true
 }
 
 /// A line of the details: a name, a gauge and a value.

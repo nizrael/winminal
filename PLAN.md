@@ -12,6 +12,7 @@ Every step ends with tests and its own commit. The current version is on the
 - [x] Import of connections from PuTTY and WinSCP
 - [x] Compression of the traffic
 - [x] Load of the server below the terminal
+- [x] Port forwarding: local (`-L`), remote (`-R`), SOCKS proxy (`-D`), changed in open sessions too
 
 **Windows of Linux programs**
 - [x] X11 forwarding, built-in X server
@@ -37,12 +38,14 @@ Every step ends with tests and its own commit. The current version is on the
 
 - [ ] OpenSSH agent and Pageant
 - [ ] WSL
+- [ ] Port forwarding
 - [ ] Sessions after Windows has restarted the computer for an update
 
-## Next: port forwarding
+## Next: master password
 
-- [ ] Local (`-L`), remote (`-R`), dynamic SOCKS (`-D`)
-- [ ] Settings in the connection editor, visible state
+- [ ] Optional: off by default, passwords are then encrypted by Windows as now
+- [ ] When on: asked once after the start, passwords can't be read without it
+- [ ] Setting, changing and removing it; what to do when it is forgotten
 
 ## Later
 
@@ -69,4 +72,3 @@ Every step ends with tests and its own commit. The current version is on the
 
 - Telnet, serial (COM port), Rlogin: only if really needed
 - Importing passwords from WinSCP
-- A master password
