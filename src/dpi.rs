@@ -10,7 +10,8 @@
 //! window is minimized.
 //!
 //! The taskbar sometimes doesn't notice that the window is on another screen, and
-//! the window then gets minimized to the wrong one. So its button is made anew.
+//! the window then gets minimized to the wrong one. So its button is made anew,
+//! but only right before minimizing, because the button blinks.
 use std::cell::Cell;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::*;
@@ -34,9 +35,9 @@ struct State {
 
 /// Sent to ourselves to switch to the pending scaling.
 const SWITCH: u32 = WM_APP + 0x57;
-/// Timer after which the taskbar is told about another screen. The taskbar hears
-/// of the move on its own first, and has to be done with that.
-const TELL: usize = 0x57;
+/// Timer after which the window is minimized: the taskbar needs a moment to place
+/// the new button, to which the window then flies.
+const MINIMIZE: usize = 0x57;
 
 thread_local!(static STATE: Cell<State> = const {
     Cell::new(State { winit: None, dpi: 96, dragging: false, pending: None, screen: 0, target: None })
@@ -62,12 +63,14 @@ unsafe extern "system" fn procedure(window: HWND, msg: u32, w: WPARAM, l: LPARAM
     #[cfg(feature = "window-log")]
     log(window, msg, w, l);
     unsafe {
+        if msg == WM_SIZE && w as u32 == SIZE_MINIMIZED {
+            KillTimer(window, MINIMIZE);
+        }
         match msg {
             WM_ENTERSIZEMOVE => update(|s| s.dragging = true),
             WM_EXITSIZEMOVE => {
                 let r = CallWindowProcW(winit, window, msg, w, l);
                 update(|s| s.dragging = false);
-                notice_screen(window);
                 if STATE.get().pending.is_some() {
                     PostMessageW(window, SWITCH, 0, 0);
                 }
@@ -98,15 +101,16 @@ unsafe extern "system" fn procedure(window: HWND, msg: u32, w: WPARAM, l: LPARAM
                 // Windows places maximized windows itself.
                 return change(window, dpi, *(l as *const RECT), IsZoomed(window) == 0);
             }
-            // Moved by keys or by another program.
-            WM_WINDOWPOSCHANGED if !STATE.get().dragging => notice_screen(window),
-            WM_TIMER if w == TELL => {
-                KillTimer(window, TELL);
-                let screen = screen_of(window);
-                if !STATE.get().dragging && IsIconic(window) == 0 && screen != STATE.get().screen {
-                    update(|s| s.screen = screen);
-                    renew_button(window);
+            WM_SYSCOMMAND if w as u32 & 0xfff0 == SC_MINIMIZE && IsIconic(window) == 0 && screen_of(window) != STATE.get().screen => {
+                update(|s| s.screen = screen_of(window));
+                renew_button(window);
+                if SetTimer(window, MINIMIZE, 150, None) != 0 {
+                    return 0;
                 }
+            }
+            WM_TIMER if w == MINIMIZE => {
+                KillTimer(window, MINIMIZE);
+                PostMessageW(window, WM_SYSCOMMAND, SC_MINIMIZE as WPARAM, 0);
                 return 0;
             }
             WM_WINDOWPOSCHANGING => {
@@ -170,7 +174,7 @@ fn log(window: HWND, msg: u32, w: WPARAM, l: LPARAM) {
         WM_SYSCOMMAND => "command",
         WM_ACTIVATE => "activate",
         SWITCH => "switch",
-        WM_TIMER if w == TELL => "tell-taskbar",
+        WM_TIMER if w == MINIMIZE => "minimize",
         WM_MOVE if !STATE.get().dragging => "move",
         _ => return,
     };
@@ -198,15 +202,6 @@ fn log(window: HWND, msg: u32, w: WPARAM, l: LPARAM) {
 
 fn screen_of(window: HWND) -> isize {
     unsafe { MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST) as isize }
-}
-
-/// (Re)starts the timer when the window is on another screen than before.
-fn notice_screen(window: HWND) {
-    unsafe {
-        if IsWindowVisible(window) != 0 && IsIconic(window) == 0 && screen_of(window) != STATE.get().screen {
-            SetTimer(window, TELL, 300, None);
-        }
-    }
 }
 
 /// Takes the window off the taskbar and puts it there again.
