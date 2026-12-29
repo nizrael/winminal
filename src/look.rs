@@ -46,7 +46,7 @@ impl Look {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         style(&cc.egui_ctx);
         fonts(&cc.egui_ctx);
-        title_bar(cc);
+        native_window(cc);
         Self {
             backdrop: cc.egui_ctx.load_texture("backdrop", backdrop(), egui::TextureOptions::LINEAR),
             blur: cc.gl.as_ref().and_then(|gl| Blur::new(gl)).map(Arc::new),
@@ -485,8 +485,9 @@ fn style(ctx: &egui::Context) {
     });
 }
 
-/// Colors the title bar like the window. Windows 10 only knows a dark one.
-fn title_bar(cc: &eframe::CreationContext<'_>) {
+/// Sets up the native window. Colors the title bar like the content;
+/// Windows 10 only knows a dark one.
+fn native_window(cc: &eframe::CreationContext<'_>) {
     cc.egui_ctx.send_viewport_cmd(egui::ViewportCommand::SetTheme(egui::SystemTheme::Dark));
     #[cfg(windows)]
     {
@@ -494,6 +495,7 @@ fn title_bar(cc: &eframe::CreationContext<'_>) {
         use windows_sys::Win32::Graphics::Dwm::{DWMWA_CAPTION_COLOR, DwmSetWindowAttribute};
         let Ok(RawWindowHandle::Win32(h)) = cc.window_handle().map(|h| h.as_raw()) else { return };
         let color = u32::from_le_bytes([BASE[0], BASE[1], BASE[2], 0]);
+        crate::dpi::follow_windows(h.hwnd.get() as _);
         // Fails harmlessly where it isn't supported.
         unsafe { DwmSetWindowAttribute(h.hwnd.get() as _, DWMWA_CAPTION_COLOR as u32, (&raw const color).cast(), 4) };
     }
