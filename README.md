@@ -8,7 +8,11 @@ from the terminal, without a separate file panel.
 
 [Download the latest version](https://github.com/nizrael/winminal/releases/latest)
 
-![Winminal](docs/terminal.png)
+![A session on a server, with its load below the terminal](docs/terminal.png)
+
+| Start page | Light theme |
+|---|---|
+| ![Saved connections and shells of this computer](docs/connections.png) | ![The same session in the light theme](docs/light.png) |
 
 ## Installation
 
@@ -22,21 +26,35 @@ installs them only when you ask. The digital signature of every update is checke
 
 ## Features
 
-- Sessions as icons on the left, a translucent interface with blur under dialogs. Three themes for the whole window: dark, classic, light.
-- Open sessions are remembered and listed again after an update or a restart, to be connected with one click.
-- The desktop shows through the window, blurred on Windows 11. The strength is adjustable and can be zero.
+**Files**
+- Copy files and folders in Explorer and paste them into the folder open in the terminal, and the other way round.
+  Progress is shown below the terminal and can be cancelled; existing files are replaced only after a question.
+
+**Connections**
 - Saved connections, search, quick connect: host and port first, then user and password.
-- Import of connections from PuTTY and WinSCP (without passwords): Settings → Import.
 - Login by password, key (OpenSSH, `.ppk`), OpenSSH certificate, SSH agent
   (OpenSSH, Pageant) and keyboard-interactive.
 - The server's key is checked, with a warning if it has changed.
 - Passwords are encrypted by Windows (DPAPI) for the current user.
-- Windows of Linux programs open on your computer (X11). The X server is built in and runs only when needed.
-- Local sessions next to the servers: every installed PowerShell, Command Prompt and WSL are found by themselves.
+- Import of connections from PuTTY and WinSCP (without passwords): Settings → Import.
+- Optional compression of the traffic, on by default for connections that show windows of Linux programs.
+
+**Sessions**
+- Icons on the left, any number of sessions in one window.
+- Open sessions are remembered and listed again after an update or a restart, to be connected with one click.
+- PowerShell (every installed version), Command Prompt and WSL of this computer, next to the servers.
   "Admin" opens PowerShell or Command Prompt with administrator rights, in a separate window.
-- Compressed traffic, on by default for connections that show windows of Linux programs.
 - A strip below the terminal: CPU, GPU, memory and disks of the server (Linux), details on hover.
   NVIDIA, AMD and Intel cards are shown if the server reports their load. Only the open session is polled.
+
+**Windows of Linux programs (X11)**
+- They open on your computer, nothing has to be installed: the X server is built in and runs only when needed.
+  An X server of your own can be used instead. Programs that need OpenGL don't work with the built-in one.
+- They close together with their session.
+
+**Looks**
+- Three themes for the whole window: dark, classic (PuTTY) and light.
+- The desktop shows through the window, blurred on Windows 11, from 0 to 100%.
 - The window is redrawn only when something changes, so an idle program doesn't use the CPU.
 
 What isn't done or checked yet is listed in [PLAN.md](PLAN.md).
@@ -99,7 +117,9 @@ scripts/test.sh --screen /tmp/shots # also takes screenshots of the window
 | `src/dpi.rs` | moving the window between screens with different scaling |
 | `src/import.rs` | reading connections of PuTTY and WinSCP |
 | `src/update.rs` | checking for and installing new versions |
-| `src/store.rs` | storing connections and passwords |
+| `src/store.rs` | storing connections, passwords and open sessions |
+
+The icon is made from `assets/icon.png` by `scripts/make-icon.py`.
 
 ## Releasing
 
