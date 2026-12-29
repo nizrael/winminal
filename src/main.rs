@@ -2,6 +2,10 @@
 use eframe::egui;
 
 fn main() -> eframe::Result {
+    #[cfg(windows)]
+    if let Some(code) = winminal::xserver::in_place_of_cmd() {
+        std::process::exit(code);
+    }
     // Its own button on the taskbar, whoever has started it.
     #[cfg(windows)]
     unsafe {
@@ -19,12 +23,11 @@ fn main() -> eframe::Result {
     let first = args.next().unwrap_or_default();
     let admin = (first == winminal::local::ADMIN).then(|| args.next().unwrap_or_default());
     let restarted = first == winminal::store::RESTARTED;
-    let title = if winminal::local::elevated() { "Winminal (Administrator)" } else { "Winminal" };
     let handle = rt.handle().clone();
     // Starting takes much more memory than running, mostly in the graphics driver.
     handle.spawn(async {
         tokio::time::sleep(std::time::Duration::from_secs(10)).await;
         winminal::look::release_memory();
     });
-    eframe::run_native(title, options, Box::new(|cc| Ok(Box::new(winminal::app::App::new(cc, handle, admin, restarted)))))
+    eframe::run_native(winminal::app::title(winminal::local::elevated()), options, Box::new(|cc| Ok(Box::new(winminal::app::App::new(cc, handle, admin, restarted)))))
 }

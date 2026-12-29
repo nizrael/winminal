@@ -38,6 +38,7 @@ Every step ends with tests and its own commit. The current version is on the
 
 - [ ] OpenSSH agent and Pageant
 - [ ] WSL
+- [ ] Own title bar: layouts at the maximize button, moving between screens
 - [ ] Sessions after Windows has restarted the computer for an update
 
 ## Next: master password

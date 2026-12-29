@@ -64,6 +64,10 @@ unsafe extern "system" fn procedure(window: HWND, msg: u32, w: WPARAM, l: LPARAM
     let winit = STATE.get().winit;
     #[cfg(feature = "window-log")]
     log(window, msg, w, l);
+    let next = || unsafe { CallWindowProcW(winit, window, msg, w, l) };
+    if let Some(r) = crate::title::handle(window, msg, w, l, next) {
+        return r;
+    }
     unsafe {
         if msg == WM_SIZE && w as u32 == SIZE_MINIMIZED {
             KillTimer(window, MINIMIZE);

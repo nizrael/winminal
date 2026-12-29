@@ -885,6 +885,9 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.look.paint_backdrop(ui, self.store.settings.transparency as f32 / 100.0);
+        #[cfg(windows)]
+        egui::Panel::top("title").frame(egui::Frame::NONE).exact_size(crate::title::HEIGHT).resizable(false).show_separator_line(false)
+            .show(ui, |ui| crate::title::show(ui, title(self.elevated)));
         let gap = look::GAP;
         let bar = look::glass().inner_margin(Margin::symmetric(0, 8)).outer_margin(Margin { right: 0, ..Margin::same(gap) });
         egui::Panel::left("sessions").frame(bar).exact_size(78.0).resizable(false).show_separator_line(false).show(ui, |ui| self.side_bar(ui));
@@ -978,6 +981,10 @@ fn ports_page(look: &Look, ctx: &egui::Context, rules: &mut Vec<Rule>) -> bool {
         ui.horizontal(|ui| done = ui.add_enabled(wrong.is_none(), primary("Done")).clicked());
     });
     done || left
+}
+
+pub fn title(elevated: bool) -> &'static str {
+    if elevated { "Winminal (Administrator)" } else { "Winminal" }
 }
 
 /// What is typed on the start page, as a base for a new saved connection.

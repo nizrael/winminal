@@ -12,6 +12,8 @@ pub mod session;
 pub mod ssh;
 pub mod stats;
 pub mod store;
+#[cfg(windows)]
+pub mod title;
 pub mod update;
 pub mod view;
 pub mod xserver;

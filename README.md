@@ -61,7 +61,7 @@ installs them only when you ask. The digital signature of every update is checke
 
 **Looks**
 - Three themes for the whole window: dark, classic (PuTTY) and light.
-- The desktop shows through the window, blurred on Windows 11, from 0 to 100%.
+- The desktop shows through the window, blurred on Windows 11, from 0 to 100%, title bar included.
 - The window is redrawn only when something changes, so an idle program doesn't use the CPU.
 
 What isn't done or checked yet is listed in [PLAN.md](PLAN.md).
@@ -122,6 +122,7 @@ scripts/test.sh --screen /tmp/shots # also takes screenshots of the window
 | `src/stats.rs` | load of the server: polling and parsing |
 | `src/load.rs` | the strip with the load of the server and the forwarded ports |
 | `src/xserver.rs` | starting the built-in X server |
+| `src/title.rs` | the title bar |
 | `src/dpi.rs` | moving the window between screens with different scaling |
 | `src/import.rs` | reading connections of PuTTY and WinSCP |
 | `src/update.rs` | checking for and installing new versions |

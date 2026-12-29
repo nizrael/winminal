@@ -99,12 +99,51 @@ fn start(dir: &Path, display: u16, auth: &Path) -> Result<tokio::process::Child>
     c.current_dir(dir).arg(format!(":{display}")).arg("-auth").arg(auth);
     c.args(["-multiwindow", "-clipboard", "-notrayicon", "-nowgl", "-silent-dup-error", "-dpi", "auto"]);
     c.args(["-nolisten", "inet6", "-nolisten", "hyperv", "-logfile"]).arg(dir.with_file_name("xserver.log"));
+    #[cfg(windows)]
+    if let Ok(us) = std::env::current_exe() {
+        c.env("COMSPEC", us).env(IN_PLACE_OF_CMD, "1");
+    }
     c.kill_on_drop(true);
     c.stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
     let child = c.spawn().map_err(|e| format!("can't start it: {e}"))?;
     #[cfg(windows)]
     end_with_us(&child);
     Ok(child)
+}
+
+/// Set for the X server, and so for what it starts.
+#[cfg(windows)]
+const IN_PLACE_OF_CMD: &str = "WINMINAL_IN_PLACE_OF_CMD";
+
+/// The X server runs its keyboard compiler through `cmd.exe`, which flashes a
+/// console window. It takes us for that `cmd.exe`, and we do the same without a
+/// window. Gives the exit code if this process was started for that.
+#[cfg(windows)]
+pub fn in_place_of_cmd() -> Option<i32> {
+    use std::os::windows::{ffi::OsStringExt, process::CommandExt};
+    std::env::var_os(IN_PLACE_OF_CMD)?;
+    // As it is: the usual splitting doesn't know the quotes of cmd.
+    let line = unsafe {
+        let p = windows_sys::Win32::System::Environment::GetCommandLineW();
+        let n = (0..).take_while(|i| *p.add(*i) != 0).count();
+        std::ffi::OsString::from_wide(std::slice::from_raw_parts(p, n))
+    };
+    let run = |line: &str| {
+        let (program, rest) = compiler(line)?;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        std::process::Command::new(program).raw_arg(rest).creation_flags(CREATE_NO_WINDOW).status().ok()?.code()
+    };
+    Some(run(&line.to_string_lossy()).unwrap_or(1))
+}
+
+/// Finds the program and its arguments in `cmd.exe /c ""program" arguments"`.
+/// Nothing but the keyboard compiler is accepted.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn compiler(line: &str) -> Option<(&str, &str)> {
+    let command = line.split_once(" /c ")?.1.trim().strip_prefix('"')?.strip_suffix('"')?;
+    let (program, rest) = command.strip_prefix('"')?.split_once('"')?;
+    let name = program.rsplit(['\\', '/']).next()?.to_lowercase();
+    matches!(name.as_str(), "xkbcomp" | "xkbcomp.exe").then_some((program, rest.trim()))
 }
 
 /// Even if this program is killed, the server must not stay behind.
@@ -176,6 +215,14 @@ mod tests {
         }
         std::fs::remove_dir_all(dir).unwrap();
         assert!(extract(&archive[..1000], Path::new("/nowhere")).is_err());
+    }
+
+    #[test]
+    fn finds_the_keyboard_compiler() {
+        let line = r#"C:\My Tools\winminal.exe /c ""C:\x y\xkbcomp" -w 1 "-RC:\x y\xkbdata" -eml "End" "C:\t\server-20.xkm"""#;
+        assert_eq!(compiler(line), Some((r"C:\x y\xkbcomp", r#"-w 1 "-RC:\x y\xkbdata" -eml "End" "C:\t\server-20.xkm""#)));
+        assert_eq!(compiler(r#"cmd.exe /c ""C:\calc.exe" 1""#), None);
+        assert_eq!(compiler("winminal.exe"), None);
     }
 
     #[test]

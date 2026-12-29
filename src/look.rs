@@ -39,7 +39,7 @@ pub struct Palette {
     field: Color32,
     select: Color32,
     menu: Color32,
-    /// The title bar and the darkest part of the backdrop.
+    /// The darkest part of the backdrop.
     base: [u8; 3],
     /// Tint of dialogs, laid over what is blurred behind them.
     tint: Color32,
@@ -121,19 +121,15 @@ impl Look {
         self.backdrop.set(backdrop(), egui::TextureOptions::LINEAR);
     }
 
-    /// Windows 11 blurs the desktop behind the window, also under the title bar.
+    /// Windows 11 blurs the desktop behind the window.
     /// Older versions show it as it is.
     pub fn set_transparent(&self, _on: bool) {
         #[cfg(windows)]
         if let Some(window) = self.window {
             use windows_sys::Win32::Graphics::Dwm::*;
-            let solid = u32::from_le_bytes([pal().base[0], pal().base[1], pal().base[2], 0]);
             let kind = if _on { DWMSBT_TRANSIENTWINDOW } else { DWMSBT_NONE } as u32;
-            let caption = if _on { DWMWA_COLOR_DEFAULT } else { solid };
-            for (what, value) in [(DWMWA_SYSTEMBACKDROP_TYPE, kind), (DWMWA_CAPTION_COLOR, caption)] {
-                // Fails harmlessly where it isn't supported.
-                unsafe { DwmSetWindowAttribute(window, what as u32, (&raw const value).cast(), 4) };
-            }
+            // Fails harmlessly where it isn't supported.
+            unsafe { DwmSetWindowAttribute(window, DWMWA_SYSTEMBACKDROP_TYPE as u32, (&raw const kind).cast(), 4) };
         }
     }
 
@@ -169,7 +165,7 @@ impl Look {
 
 fn apply(ctx: &egui::Context, theme: usize) {
     THEME.store(theme.min(PALETTES.len() - 1), Relaxed);
-    // The title bar; also the color of the blur behind the window.
+    // The menu of the title bar; also the color of the blur behind the window.
     ctx.send_viewport_cmd(egui::ViewportCommand::SetTheme(if pal().light { egui::SystemTheme::Light } else { egui::SystemTheme::Dark }));
     style(ctx);
 }
@@ -676,6 +672,7 @@ fn native_window(cc: &eframe::CreationContext<'_>) -> Option<windows_sys::Win32:
     let RawWindowHandle::Win32(h) = cc.window_handle().ok()?.as_raw() else { return None };
     let window = h.hwnd.get() as _;
     crate::dpi::follow_windows(window);
+    crate::title::take_over(window, &cc.egui_ctx);
     Some(window)
 }
 
