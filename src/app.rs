@@ -4,7 +4,7 @@ use crate::import::{self, Found};
 use crate::load;
 use crate::local::{self, Kind, Shell};
 use crate::look::{self, Card, Clicked, Icon, Look, SessionIcon, pal, primary, secondary};
-use crate::master::{Key, Master};
+use crate::master::Vault;
 use crate::session::{Load, Session, Status, Target};
 use crate::ssh::{Ask, Profile, Screen};
 use crate::store::{self, Saved, Store};
@@ -15,6 +15,9 @@ use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, mpsc};
 use std::time::Duration;
 use zeroize::Zeroizing;
+
+mod master;
+use master::{MasterDialog, Purpose, Then};
 
 struct Tab {
     id: u64,
@@ -29,7 +32,7 @@ struct Editor {
     /// Position in the list; None for a new connection.
     index: Option<usize>,
     value: Saved,
-    password: String,
+    password: Zeroizing<String>,
     port: String,
     /// The page with forwarded ports is open.
     ports: bool,
@@ -37,38 +40,11 @@ struct Editor {
     save: bool,
 }
 
-/// What waits for the master password.
-#[derive(Clone)]
-enum Then {
-    Connect(Saved),
-    Reconnect(u64),
-    SaveEditor,
-}
-
-enum Purpose {
-    Unlock(Then),
-    Set,
-    Change,
-    Remove,
-    /// Deletes the saved passwords.
-    Forget,
-}
-
-struct MasterDialog {
-    what: Purpose,
-    /// The master password; a new one and its repetition.
-    old: Zeroizing<String>,
-    new: [Zeroizing<String>; 2],
-    error: Option<String>,
-    /// For so many more frames it is put above the others: in the first one the
-    /// click that opens it still brings its own dialog up.
-    raise: u8,
-}
-
-impl MasterDialog {
-    fn new(what: Purpose) -> Option<Self> {
-        Some(Self { what, old: Default::default(), new: Default::default(), error: None, raise: 3 })
-    }
+/// Why the settings were not saved.
+struct NotSaved {
+    text: String,
+    /// Another window has changed them, and they were read anew.
+    conflict: bool,
 }
 
 pub struct App {
@@ -85,8 +61,10 @@ pub struct App {
     editor: Option<Editor>,
     delete: Option<usize>,
     master: Option<MasterDialog>,
-    /// Known once the master password was typed.
-    key: Option<Key>,
+    vault: Vault,
+    /// The settings file as this window has read or written it.
+    on_disk: Option<Vec<u8>>,
+    focused: bool,
     settings: bool,
     /// Connections of other programs, and which of them to take.
     import: Option<Vec<(Found, bool)>>,
@@ -111,9 +89,9 @@ pub struct App {
 
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>, rt: tokio::runtime::Handle, admin: Option<String>, restarted: bool) -> Self {
-        let (mut store, error) = match Store::load() {
-            Ok(s) => (s, None),
-            Err(e) => (Store::default(), Some(format!("Can't read the settings file, so changes won't be saved: {e}"))),
+        let (mut store, on_disk, error) = match Store::load() {
+            Ok((s, b)) => (s, b, None),
+            Err(e) => (Store::default(), None, Some(format!("Can't read the settings file, so changes won't be saved: {e}"))),
         };
         store.settings.theme = store.settings.theme.min(view::THEMES.len() - 1);
         store.settings.transparency = store.settings.transparency.min(100);
@@ -126,10 +104,16 @@ impl App {
             rt, store, broken: error.is_some() || admin.is_some(), tabs: vec![], active: None, next_id: 0, quick: String::new(), quick_port: "22".into(),
             editor: None, delete: None,
             master: None,
-            key: None, settings: false, import: None, answers: vec![], error, hidden: false, updater, update: false,
+            vault: Vault::default(), on_disk, focused: true, settings: false, import: None, answers: vec![], error, hidden: false, updater, update: false,
             shells: local::find(), elevated: local::elevated(), only_shells: admin.is_some(), errors: mpsc::channel(),
             memory: if admin.is_none() { store::lock_sessions(restarted) } else { None }, remembered: Default::default(),
         };
+        app.set_lock_time();
+        app.bind_old_passwords();
+        let ctx = cc.egui_ctx.clone();
+        app.rt.spawn(app.vault.clone().watch(move || ctx.request_repaint()));
+        // The first answer may take a moment.
+        std::thread::spawn(crate::tpm::available);
         if app.memory.is_some() {
             app.restore();
             store::restart_with_windows();
@@ -143,8 +127,41 @@ impl App {
     }
 
     fn save(&mut self) {
-        if !self.broken && let Err(e) = self.store.save() {
-            self.error = Some(format!("Can't save settings: {e}"));
+        if let Err(e) = self.try_save() {
+            self.error = Some(e.text);
+        }
+    }
+
+    fn try_save(&mut self) -> Result<(), NotSaved> {
+        if self.broken {
+            return Ok(());
+        }
+        if store::on_disk() != self.on_disk {
+            self.read_again();
+            return Err(NotSaved { text: "Another window of Winminal has changed the settings, so this change wasn't saved. Please repeat it.".into(), conflict: true });
+        }
+        let bytes = self.store.save().map_err(|e| NotSaved { text: format!("Can't save settings: {e}"), conflict: false })?;
+        self.on_disk = Some(bytes);
+        Ok(())
+    }
+
+    /// Takes over what another window has changed.
+    fn read_again(&mut self) {
+        let Ok((store, bytes)) = Store::load() else { return };
+        if store.master != self.store.master {
+            self.vault.set(None);
+        }
+        let old = std::mem::replace(&mut self.store, store);
+        self.on_disk = bytes;
+        // Positions in the old list mean nothing now.
+        (self.editor, self.delete) = (None, None);
+        // The look is changed by the dialog or at the next start.
+        self.store.settings.theme = old.settings.theme;
+        self.store.settings.transparency = old.settings.transparency;
+        self.set_lock_time();
+        for t in self.tabs.iter_mut().filter(|t| t.shell.is_none()) {
+            let known = self.store.connections.iter().find(|c| c.name == t.saved.name && c.same_target(&t.saved));
+            t.saved.secret = known.and_then(|c| c.secret.clone());
         }
     }
 
@@ -156,7 +173,7 @@ impl App {
             host: c.host.clone(),
             port: c.port,
             user: c.user.clone(),
-            password: c.secret.as_deref().and_then(|s| store::decrypt(s, self.key.as_ref())),
+            password: c.secret.as_deref().and_then(|s| store::decrypt(s, self.vault.key().as_ref(), &c.place())),
             key_file: path(&c.key_file),
             cert_file: path(&c.cert_file),
             use_agent: c.use_agent,
@@ -233,15 +250,6 @@ impl App {
                 ctx.request_repaint();
             }
         });
-    }
-
-    /// Asks for the master password if it is needed for this connection.
-    fn locked(&mut self, c: &Saved, then: Then) -> bool {
-        let locked = self.key.is_none() && self.store.master.is_some() && c.secret.as_deref().is_some_and(store::needs_master);
-        if locked {
-            self.master = MasterDialog::new(Purpose::Unlock(then));
-        }
-        locked
     }
 
     fn connect(&mut self, ctx: &egui::Context, c: Saved) {
@@ -428,7 +436,7 @@ impl App {
     }
 
     fn edit(&mut self, index: Option<usize>, value: Saved) {
-        self.editor = Some(Editor { index, port: value.port.to_string(), password: String::new(), ports: false, save: false, value });
+        self.editor = Some(Editor { index, port: value.port.to_string(), password: Default::default(), ports: false, save: false, value });
     }
 
     fn editor_dialog(&mut self, ctx: &egui::Context) {
@@ -445,7 +453,10 @@ impl App {
         let r = self.look.modal(ctx, "editor", if e.index.is_some() { "Edit connection" } else { "New connection" }, |ui| {
             let field = |ui: &mut egui::Ui, label: &str, v: &mut String, hint: &str, secret: bool| {
                 ui.label(RichText::new(label).color(pal().muted));
-                ui.add(egui::TextEdit::singleline(v).hint_text(hint).password(secret).desired_width(300.0).margin(Margin::symmetric(8, 6)));
+                let r = ui.add(egui::TextEdit::singleline(v).hint_text(hint).password(secret).desired_width(300.0).margin(Margin::symmetric(8, 6)));
+                if secret {
+                    look::forget_typing(ctx, r.id);
+                }
                 ui.end_row();
             };
             egui::Grid::new("fields").num_columns(2).spacing([14.0, 9.0]).show(ui, |ui| {
@@ -484,19 +495,14 @@ impl App {
             });
         });
         if (save || std::mem::take(&mut e.save)) && wrong.is_none() {
-            if !e.password.is_empty() && self.store.master.is_some() && self.key.is_none() {
-                self.master = MasterDialog::new(Purpose::Unlock(Then::SaveEditor));
-                return;
-            }
             let mut e = self.editor.take().unwrap();
             e.value.host = e.value.host.trim().to_owned();
             e.value.user = e.value.user.trim().to_owned();
             e.value.port = e.port.trim().parse().unwrap();
-            if !e.password.is_empty() {
-                e.value.secret = store::encrypt(&e.password, self.key.as_ref());
-                if e.value.secret.is_none() {
-                    self.error = Some("Windows couldn't encrypt the password, so it wasn't saved".into());
-                }
+            let old = e.index.map(|i| self.store.connections[i].clone());
+            if !self.save_password(&e.password, &mut e.value, old.as_ref()) {
+                self.editor = Some(e);
+                return;
             }
             match e.index {
                 Some(i) => {
@@ -580,13 +586,8 @@ impl App {
                             master = MasterDialog::new(Purpose::Set);
                         }
                         ui.label(RichText::new("not set").color(pal().muted));
-                    } else {
-                        if ui.button("Change…").clicked() {
-                            master = MasterDialog::new(Purpose::Change);
-                        }
-                        if ui.button("Remove…").clicked() {
-                            master = MasterDialog::new(Purpose::Remove);
-                        }
+                    } else if ui.button("Options…").clicked() {
+                        master = MasterDialog::new(Purpose::Options);
                     }
                 });
                 ui.end_row();
@@ -799,6 +800,9 @@ impl App {
                             let label = match prompt.as_str() { "Passphrase" => "Key passphrase", p => p };
                             ui.label(RichText::new(label).color(pal().muted));
                             let e = ui.add(egui::TextEdit::singleline(a).password(!echo).desired_width(320.0).margin(Margin::symmetric(8, 7)));
+                            if !echo {
+                                look::forget_typing(ctx, e.id);
+                            }
                             if next || (ctx.memory(|m| m.focused().is_none()) && !e.lost_focus()) {
                                 e.request_focus();
                             }
@@ -920,180 +924,6 @@ impl App {
         }
     }
 
-    fn go_on(&mut self, ctx: &egui::Context, then: Then, without_password: bool) {
-        match then {
-            Then::Connect(c) => {
-                let secret = c.secret.clone();
-                self.connect_now(ctx, Saved { secret: secret.filter(|_| !without_password), ..c.clone() });
-                // For the next time.
-                if let Some(t) = self.tabs.last_mut() {
-                    t.saved = c;
-                }
-            }
-            Then::Reconnect(id) => {
-                if let Some(saved) = self.tabs.iter().find(|t| t.id == id).map(|t| t.saved.clone()) {
-                    self.reconnect(ctx, id, if without_password { Saved { secret: None, ..saved } } else { saved });
-                }
-            }
-            Then::SaveEditor => {
-                if let Some(e) = &mut self.editor {
-                    e.save = true;
-                    ctx.request_repaint();
-                }
-            }
-        }
-    }
-
-    /// Encrypts all saved passwords anew: with another master password, or
-    /// without one. Changes nothing if anything goes wrong.
-    fn encrypt_again(&mut self, new: Option<(Master, Key)>) -> Result<(), String> {
-        let (master, key) = new.unzip();
-        let again = |c: &Saved| match &c.secret {
-            Some(s) => match store::decrypt(s, self.key.as_ref()) {
-                Some(p) => store::encrypt(&Zeroizing::new(p), key.as_ref()).map(Some).ok_or("Windows couldn't encrypt the passwords, so nothing was changed"),
-                // It was of no use before either.
-                None => Ok(c.secret.clone()),
-            },
-            None => Ok(None),
-        };
-        let list = self.store.connections.iter().map(again).collect::<Result<Vec<_>, _>>()?;
-        let tabs = self.tabs.iter().map(|t| again(&t.saved)).collect::<Result<Vec<_>, _>>()?;
-        self.store.connections.iter_mut().zip(list).for_each(|(c, s)| c.secret = s);
-        self.tabs.iter_mut().zip(tabs).for_each(|(t, s)| t.saved.secret = s);
-        (self.store.master, self.key) = (master, key);
-        self.save();
-        Ok(())
-    }
-
-    fn forget_passwords(&mut self) {
-        let all = self.store.connections.iter_mut().chain(self.tabs.iter_mut().map(|t| &mut t.saved));
-        for c in all.filter(|c| c.secret.as_deref().is_some_and(store::needs_master)) {
-            c.secret = None;
-        }
-        // The dialog may hold one as well.
-        if let Some(e) = &mut self.editor {
-            e.value.secret.take_if(|s| store::needs_master(s));
-        }
-        (self.store.master, self.key) = (None, None);
-        self.save();
-    }
-
-    /// Does what the dialog is for, or opens it again with an error.
-    fn master_done(&mut self, ctx: &egui::Context, mut d: MasterDialog) {
-        if let Purpose::Unlock(_) | Purpose::Change | Purpose::Remove = d.what
-            && let Some(m) = &self.store.master
-        {
-            match m.unlock(&d.old) {
-                Ok(key) => self.key = Some(key),
-                Err(e) => {
-                    d.old = Default::default();
-                    d.error = Some(e.into());
-                    self.master = Some(d);
-                    return;
-                }
-            }
-        }
-        let result = match &d.what {
-            Purpose::Unlock(then) => {
-                self.go_on(ctx, then.clone(), false);
-                Ok(())
-            }
-            Purpose::Set | Purpose::Change => match Master::new(&d.new[0]) {
-                Some(new) => self.encrypt_again(Some(new)),
-                None => Err("Windows couldn't encrypt anything, so nothing was changed".into()),
-            },
-            Purpose::Remove => self.encrypt_again(None),
-            Purpose::Forget => {
-                self.forget_passwords();
-                Ok(())
-            }
-        };
-        if let Err(e) = result {
-            d.error = Some(e);
-            self.master = Some(d);
-        }
-    }
-
-    fn master_dialog(&mut self, ctx: &egui::Context) {
-        let Some(mut d) = self.master.take() else { return };
-        if d.raise > 0 {
-            d.raise -= 1;
-            look::raise(ctx, "master");
-        }
-        let count = self.store.connections.iter().filter(|c| c.secret.is_some()).count();
-        let (title, text, go) = match d.what {
-            Purpose::Unlock(_) => ("Master password", "It opens the saved passwords until the program is closed.".to_owned(), "Unlock"),
-            Purpose::Set => ("Set a master password", "It will be asked for once after each start, when a saved password is needed.\nThere is no way to recover it. If you forget it, the saved passwords are lost.".into(), "Set"),
-            Purpose::Change => ("Change the master password", String::new(), "Change"),
-            Purpose::Remove => ("Remove the master password?", "Saved passwords will be encrypted only by Windows.".into(), "Remove"),
-            Purpose::Forget => ("Delete saved passwords?", format!("Without the master password they can't be read. Deleted will be: {count}.\nThe connections stay, their passwords will be asked for. The master password is removed."), "Delete"),
-        };
-        let (mut yes, mut no, mut forgot, mut without) = (false, false, false, false);
-        let r = self.look.modal(ctx, "master", title, |ui| {
-            if !text.is_empty() {
-                ui.label(RichText::new(text).color(pal().muted));
-                ui.add_space(6.0);
-            }
-            let mut fields: Vec<(&str, &mut String)> = vec![];
-            if matches!(d.what, Purpose::Unlock(_) | Purpose::Change | Purpose::Remove) {
-                fields.push((if matches!(d.what, Purpose::Change) { "Current password" } else { "Master password" }, &mut d.old));
-            }
-            if matches!(d.what, Purpose::Set | Purpose::Change) {
-                let [new, repeat] = &mut d.new;
-                fields.extend([("New password", &mut **new), ("New password again", &mut **repeat)]);
-            }
-            let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
-            let last = fields.len().saturating_sub(1);
-            let mut next = false;
-            let mut submit = false;
-            for (i, (label, value)) in fields.into_iter().enumerate() {
-                ui.label(RichText::new(label).color(pal().muted));
-                let e = ui.add(egui::TextEdit::singleline(value).id_salt(("master", i)).password(true).desired_width(320.0).margin(Margin::symmetric(8, 7)));
-                if next || i == 0 && ctx.memory(|m| m.focused().is_none()) && !e.lost_focus() {
-                    e.request_focus();
-                }
-                next = enter && e.lost_focus() && i < last;
-                submit |= enter && e.lost_focus() && i == last;
-            }
-            let ready = match d.what {
-                Purpose::Unlock(_) | Purpose::Remove => !d.old.is_empty(),
-                Purpose::Set => !d.new[0].is_empty() && d.new[0] == d.new[1],
-                Purpose::Change => !d.old.is_empty() && !d.new[0].is_empty() && d.new[0] == d.new[1],
-                Purpose::Forget => true,
-            };
-            if !d.new[1].is_empty() && d.new[0] != d.new[1] {
-                ui.label(RichText::new("The new passwords differ").color(pal().muted));
-            } else if let Some(e) = &d.error {
-                ui.colored_label(pal().danger, e);
-            }
-            ui.add_space(12.0);
-            ui.horizontal(|ui| {
-                yes = if matches!(d.what, Purpose::Forget) {
-                    ui.add(egui::Button::new(RichText::new(go).color(pal().danger)).min_size(vec2(110.0, 38.0))).clicked()
-                } else {
-                    ui.add_enabled(ready, primary(go)).clicked() || submit && ready
-                };
-                no = ui.add(secondary("Cancel")).clicked();
-                if matches!(d.what, Purpose::Unlock(Then::Connect(_) | Then::Reconnect(_))) {
-                    without = ui.add(secondary("Skip")).on_hover_text("Connect and type the password of the server").clicked();
-                }
-            });
-            if !matches!(d.what, Purpose::Set | Purpose::Forget) {
-                ui.add_space(4.0);
-                forgot = ui.add(egui::Button::new(RichText::new("Forgot it?").color(pal().muted)).frame(false)).clicked();
-            }
-        });
-        if yes {
-            self.master_done(ctx, d);
-        } else if forgot {
-            self.master = MasterDialog::new(Purpose::Forget);
-        } else if without && let Purpose::Unlock(then) = d.what {
-            self.go_on(ctx, then, true);
-        } else if !no && !r {
-            self.master = Some(d);
-        }
-    }
-
     fn has_status(&self) -> bool {
         self.error.is_some() || self.active_tab().is_some_and(|t| {
             let s = t.session.shared.lock().unwrap();
@@ -1104,6 +934,9 @@ impl App {
 
 impl eframe::App for App {
     fn raw_input_hook(&mut self, _ctx: &egui::Context, raw: &mut egui::RawInput) {
+        if raw.events.iter().any(|e| !matches!(e, egui::Event::WindowFocused(_) | egui::Event::PointerGone)) {
+            self.vault.touch();
+        }
         if self.active.is_some() && !self.dialog_open() {
             return;
         }
@@ -1135,7 +968,12 @@ impl eframe::App for App {
         if let Ok(e) = self.errors.1.try_recv() {
             self.error = Some(e);
         }
-        let hidden = ctx.input(|i| i.viewport().minimized == Some(true));
+        let (hidden, focused) = ctx.input(|i| (i.viewport().minimized == Some(true), i.focused));
+        // Another window may have been used meanwhile.
+        if focused && !self.focused && !self.broken && !self.dialog_open() && store::on_disk() != self.on_disk {
+            self.read_again();
+        }
+        self.focused = focused;
         for t in &self.tabs {
             t.session.watch(self.store.settings.server_load && !hidden && self.active == Some(t.id));
         }

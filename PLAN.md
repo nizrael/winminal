@@ -11,7 +11,8 @@ Every step ends with tests and its own commit. The current version is on the
 - [x] Login by password, key, `.ppk`, certificate and agent
 - [x] Import of connections from PuTTY and WinSCP
 - [x] Compression of the traffic
-- [x] Optional master password
+- [x] Optional master password, locked after a time without use; optionally with the TPM
+- [x] Saved passwords are bound to their server
 - [x] Load of the server below the terminal
 - [x] Port forwarding: local (`-L`), remote (`-R`), SOCKS proxy (`-D`), changed in open sessions too
 
@@ -39,7 +40,7 @@ Every step ends with tests and its own commit. The current version is on the
 
 - [ ] OpenSSH agent and Pageant
 - [ ] WSL
-- [ ] Master password
+- [ ] Master password with the TPM
 - [ ] Own title bar: layouts at the maximize button, moving between screens
 - [ ] Sessions after Windows has restarted the computer for an update
 
@@ -49,6 +50,7 @@ Every step ends with tests and its own commit. The current version is on the
 - [ ] Jump host (ProxyJump)
 - [ ] SOCKS5 and HTTP proxies
 - [ ] SSH agent forwarding
+- [ ] SSH keys that are made in the TPM and can't be copied
 
 **Files**
 - [ ] Faster copying of many small files
@@ -56,7 +58,6 @@ Every step ends with tests and its own commit. The current version is on the
 - [ ] Empty folders when downloading
 
 **Convenience**
-- [ ] Forgetting the master password after a time without use
 - [ ] Search in the terminal history
 - [ ] Choice of font and own colors
 - [ ] Button for choosing the key file

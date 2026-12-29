@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{mpsc, oneshot, watch};
+use zeroize::Zeroizing;
 
 pub type Error = Box<dyn std::error::Error + Send + Sync>;
 pub type Result<T> = std::result::Result<T, Error>;
@@ -19,7 +20,8 @@ pub struct Profile {
     pub port: u16,
     /// Asked for, together with the password, when empty.
     pub user: String,
-    pub password: Option<String>,
+    /// Wiped from the memory after the login.
+    pub password: Option<Zeroizing<String>>,
     pub key_file: Option<PathBuf>,
     /// OpenSSH certificate for `key_file`; `<key>-cert.pub` is used if present.
     pub cert_file: Option<PathBuf>,
@@ -275,10 +277,10 @@ done' 2>/dev/null"#;
     }
 }
 
-async fn ask_secret(ask: &Asker, title: String, prompts: Vec<(String, bool)>) -> Option<Vec<String>> {
+async fn ask_secret(ask: &Asker, title: String, prompts: Vec<(String, bool)>) -> Option<Vec<Zeroizing<String>>> {
     let (reply, answer) = oneshot::channel();
     ask(Ask::Secret { title, prompts, reply });
-    answer.await.ok()
+    Some(answer.await.ok()?.into_iter().map(Zeroizing::new).collect())
 }
 
 async fn authenticate(h: &mut client::Handle<Handler>, p: &Profile, ask: &Asker) -> Result<bool> {
@@ -287,7 +289,7 @@ async fn authenticate(h: &mut client::Handle<Handler>, p: &Profile, ask: &Asker)
     while p.user.trim().is_empty() {
         let prompts = vec![("User".into(), true), ("Password".into(), false)];
         let a = ask_secret(ask, format!("Log in to {}", p.host), prompts).await.ok_or("cancelled")?;
-        let [user, password] = <[String; 2]>::try_from(a).map_err(|_| "cancelled")?;
+        let [user, password] = <[Zeroizing<String>; 2]>::try_from(a).map_err(|_| "cancelled")?;
         p.user = user.trim().to_owned();
         // Left empty by those who log in with a key or an agent.
         p.password = Some(password).filter(|s| !s.is_empty()).or(p.password);
@@ -303,7 +305,7 @@ async fn authenticate(h: &mut client::Handle<Handler>, p: &Profile, ask: &Asker)
             let Some(a) = ask_secret(ask, title, vec![("Passphrase".into(), false)]).await else {
                 return Err("cancelled".into());
             };
-            key = keys::load_secret_key(path, a.first().map(String::as_str));
+            key = keys::load_secret_key(path, a.first().map(|s| s.as_str()));
             if key.is_err() {
                 // Wrong passphrase: ask again until it opens or is cancelled.
                 key = Err(keys::Error::KeyIsEncrypted);
@@ -331,7 +333,7 @@ async fn authenticate(h: &mut client::Handle<Handler>, p: &Profile, ask: &Asker)
         return Ok(true);
     }
     if let Some(pw) = &p.password
-        && ok(h.authenticate_password(&p.user, pw).await?)
+        && ok(h.authenticate_password(&p.user, pw.as_str()).await?)
     {
         return Ok(true);
     }
@@ -352,14 +354,15 @@ async fn authenticate(h: &mut client::Handle<Handler>, p: &Profile, ask: &Asker)
                     let list = prompts.into_iter().map(|q| (q.prompt, q.echo)).collect();
                     ask_secret(ask, title, list).await.ok_or("cancelled")?
                 };
-                step = h.authenticate_keyboard_interactive_respond(answers).await?;
+                // From here on they belong to the library.
+                step = h.authenticate_keyboard_interactive_respond(answers.iter().map(|a| a.to_string()).collect()).await?;
             }
         }
     }
     for _ in 0..3 {
         let title = format!("{}@{}", p.user, p.host);
         let a = ask_secret(ask, title, vec![("Password".into(), false)]).await.ok_or("cancelled")?;
-        if ok(h.authenticate_password(&p.user, a.concat()).await?) {
+        if ok(h.authenticate_password(&p.user, a.first().map_or("", |s| s.as_str())).await?) {
             return Ok(true);
         }
     }

@@ -18,7 +18,7 @@ fn profile(name: &str) -> Profile {
         host: "127.0.0.1".into(),
         port: 2222,
         user: "test".into(),
-        password: Some("test".into()),
+        password: Some("test".to_string().into()),
         key_file: None,
         cert_file: None,
         use_agent: false,
@@ -47,7 +47,7 @@ async fn host_key_is_asked_once_and_refusal_stops() {
 
 #[tokio::test]
 async fn wrong_password_is_refused() {
-    let p = Profile { password: Some("no".into()), ..profile("badpw") };
+    let p = Profile { password: Some("no".to_string().into()), ..profile("badpw") };
     assert!(Connection::open(&p, accept()).await.is_err());
 }
 

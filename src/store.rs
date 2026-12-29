@@ -2,6 +2,7 @@
 use crate::master::{self, Key, Master};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
+use zeroize::Zeroizing;
 
 #[derive(Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
@@ -53,6 +54,11 @@ impl Saved {
         (self.host.to_lowercase(), self.port, &self.user) == (o.host.to_lowercase(), o.port, &o.user)
     }
 
+    /// The server a password is for.
+    pub fn place(&self) -> String {
+        format!("{}:{}", self.host.trim().to_lowercase(), self.port)
+    }
+
     pub fn address(&self) -> String {
         let at = if self.user.is_empty() { "" } else { "@" };
         format!("{}{at}{}:{}", self.user, self.host, self.port)
@@ -87,15 +93,17 @@ pub struct Settings {
     /// How much of the desktop shines through the window, in percent.
     pub transparency: u8,
     pub check_updates: bool,
+    /// Minutes without use after which the master password is asked for again, 0 for never.
+    pub lock_after: u16,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { font_size: 14.0, theme: 0, scrollback: 5000, copy_on_select: true, right_click_paste: true, x11_own: false, x11_display: 0, server_load: true, transparency: 30, check_updates: true }
+        Self { font_size: 14.0, theme: 0, scrollback: 5000, copy_on_select: true, right_click_paste: true, x11_own: false, x11_display: 0, server_load: true, transparency: 30, check_updates: true, lock_after: 30 }
     }
 }
 
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Store {
     pub connections: Vec<Saved>,
@@ -136,15 +144,17 @@ pub fn load_sessions() -> Vec<OpenSession> {
 }
 
 pub fn save_sessions(list: &[OpenSession]) -> Result<(), String> {
-    write("sessions.json", &list).map_err(|e| e.to_string())
+    write("sessions.json", &list).map(drop).map_err(|e| e.to_string())
 }
 
 /// Written aside first, so that a crash can't leave half a file.
-fn write(name: &str, value: &impl Serialize) -> std::io::Result<()> {
+fn write(name: &str, value: &impl Serialize) -> std::io::Result<Vec<u8>> {
     std::fs::create_dir_all(dir())?;
     let tmp = dir().join(format!("{name}.new"));
-    std::fs::write(&tmp, serde_json::to_vec_pretty(value)?)?;
-    std::fs::rename(tmp, dir().join(name))
+    let bytes = serde_json::to_vec_pretty(value)?;
+    std::fs::write(&tmp, &bytes)?;
+    std::fs::rename(tmp, dir().join(name))?;
+    Ok(bytes)
 }
 
 /// Argument of a program that takes over from one that is closing.
@@ -166,38 +176,48 @@ pub fn dir() -> PathBuf {
     std::env::var_os(base).map(PathBuf::from).unwrap_or_else(std::env::temp_dir).join("Winminal")
 }
 
+/// The settings file as it is now, None if there is none.
+pub fn on_disk() -> Option<Vec<u8>> {
+    std::fs::read(dir().join("winminal.json")).ok()
+}
+
 impl Store {
-    /// A damaged file is an error, so that it never gets silently overwritten.
-    pub fn load() -> Result<Self, String> {
+    /// Also gives what was read. A damaged file is an error, so that it never
+    /// gets silently overwritten.
+    pub fn load() -> Result<(Self, Option<Vec<u8>>), String> {
         match std::fs::read(dir().join("winminal.json")) {
-            Ok(b) => serde_json::from_slice(&b).map_err(|e| e.to_string()),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+            Ok(b) => Ok((serde_json::from_slice(&b).map_err(|e| e.to_string())?, Some(b))),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok((Self::default(), None)),
             Err(e) => Err(e.to_string()),
         }
     }
 
-    pub fn save(&self) -> Result<(), String> {
+    /// Gives what was written.
+    pub fn save(&self) -> Result<Vec<u8>, String> {
         write("winminal.json", self).map_err(|e| e.to_string())
     }
 }
 
 #[cfg(windows)]
-fn dpapi(input: &[u8], protect: bool) -> Option<Vec<u8>> {
+fn dpapi(input: &[u8], place: &[u8], protect: bool) -> Option<Vec<u8>> {
     use windows_sys::Win32::Foundation::LocalFree;
     use windows_sys::Win32::Security::Cryptography::*;
-    let src = CRYPT_INTEGER_BLOB { cbData: input.len() as u32, pbData: input.as_ptr() as *mut u8 };
+    let blob = |b: &[u8]| CRYPT_INTEGER_BLOB { cbData: b.len() as u32, pbData: b.as_ptr() as *mut u8 };
+    let (src, place) = (blob(input), blob(place));
+    let place: *const CRYPT_INTEGER_BLOB = if place.cbData == 0 { std::ptr::null() } else { &place };
     let mut out = CRYPT_INTEGER_BLOB { cbData: 0, pbData: std::ptr::null_mut() };
     let (n, flag) = (std::ptr::null(), CRYPTPROTECT_UI_FORBIDDEN);
     unsafe {
         let ok = if protect {
-            CryptProtectData(&src, n, std::ptr::null(), n.cast(), std::ptr::null(), flag, &mut out)
+            CryptProtectData(&src, n, place, n.cast(), std::ptr::null(), flag, &mut out)
         } else {
-            CryptUnprotectData(&src, std::ptr::null_mut(), std::ptr::null(), n.cast(), std::ptr::null(), flag, &mut out)
+            CryptUnprotectData(&src, std::ptr::null_mut(), place, n.cast(), std::ptr::null(), flag, &mut out)
         };
         if ok == 0 {
             return None;
         }
         let v = std::slice::from_raw_parts(out.pbData, out.cbData as usize).to_vec();
+        zeroize::Zeroize::zeroize(std::slice::from_raw_parts_mut(out.pbData, out.cbData as usize));
         LocalFree(out.pbData.cast());
         Some(v)
     }
@@ -205,16 +225,17 @@ fn dpapi(input: &[u8], protect: bool) -> Option<Vec<u8>> {
 
 /// Passwords are only stored on Windows, where the system can encrypt them.
 #[cfg(not(windows))]
-fn dpapi(_: &[u8], _: bool) -> Option<Vec<u8>> {
+fn dpapi(_: &[u8], _: &[u8], _: bool) -> Option<Vec<u8>> {
     None
 }
 
-pub fn protect(b: &[u8]) -> Option<Vec<u8>> {
-    dpapi(b, true)
+/// `place` isn't secret, but `unprotect` needs the same one.
+pub fn protect(b: &[u8], place: &[u8]) -> Option<Vec<u8>> {
+    dpapi(b, place, true)
 }
 
-pub fn unprotect(b: &[u8]) -> Option<Vec<u8>> {
-    dpapi(b, false)
+pub fn unprotect(b: &[u8], place: &[u8]) -> Option<Zeroizing<Vec<u8>>> {
+    dpapi(b, place, false).map(Zeroizing::new)
 }
 
 pub fn hex(b: &[u8]) -> String {
@@ -225,26 +246,43 @@ pub fn unhex(s: &str) -> Option<Vec<u8>> {
     (0..s.len()).step_by(2).map(|i| u8::from_str_radix(s.get(i..i + 2)?, 16).ok()).collect()
 }
 
-/// In front of passwords that are also encrypted with the master password.
-const MASTER: &str = "master:";
+/// In front of saved passwords: encrypted by Windows, and before that with the
+/// master password. Both only for one server.
+const BOUND: &str = "server:";
+const MASTER: &str = "master+server:";
+/// Up to 0.1.4 passwords were good for any server; those of the first kind had
+/// nothing in front.
+const OLD_MASTER: &str = "master:";
 
 pub fn needs_master(secret: &str) -> bool {
-    secret.starts_with(MASTER)
+    secret.starts_with(MASTER) || secret.starts_with(OLD_MASTER)
 }
 
-pub fn encrypt(password: &str, key: Option<&Key>) -> Option<String> {
+pub fn is_old(secret: &str) -> bool {
+    !secret.starts_with(MASTER) && !secret.starts_with(BOUND)
+}
+
+/// `place` is the server it is for, see `Saved::place`.
+pub fn encrypt(password: &str, key: Option<&Key>, place: &str) -> Option<String> {
+    let place = place.as_bytes();
     Some(match key {
-        Some(k) => format!("{MASTER}{}", hex(&protect(&master::seal(k, password.as_bytes())?)?)),
-        None => hex(&protect(password.as_bytes())?),
+        Some(k) => format!("{MASTER}{}", hex(&protect(&master::seal(k, password.as_bytes(), place)?, place)?)),
+        None => format!("{BOUND}{}", hex(&protect(password.as_bytes(), place)?)),
     })
 }
 
-pub fn decrypt(secret: &str, key: Option<&Key>) -> Option<String> {
-    let bytes = match secret.strip_prefix(MASTER) {
-        Some(s) => master::open(key?, &unprotect(&unhex(s)?)?)?,
-        None => unprotect(&unhex(secret)?)?,
+pub fn decrypt(secret: &str, key: Option<&Key>, place: &str) -> Option<Zeroizing<String>> {
+    let place = place.as_bytes();
+    let bytes = if let Some(s) = secret.strip_prefix(MASTER) {
+        master::open(key?, &unprotect(&unhex(s)?, place)?, place)?
+    } else if let Some(s) = secret.strip_prefix(BOUND) {
+        unprotect(&unhex(s)?, place)?
+    } else if let Some(s) = secret.strip_prefix(OLD_MASTER) {
+        master::open(key?, &unprotect(&unhex(s)?, b"")?, b"")?
+    } else {
+        unprotect(&unhex(secret)?, b"")?
     };
-    String::from_utf8(bytes).ok()
+    Some(Zeroizing::new(str::from_utf8(&bytes).ok()?.to_owned()))
 }
 
 #[cfg(test)]

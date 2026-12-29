@@ -132,7 +132,7 @@ impl Session {
         rt.spawn(async move {
             let shared = task.shared.clone();
             let (result, end) = match target {
-                Target::Server(p) => (task.run(&p, rx).await, "Connection closed"),
+                Target::Server(p) => (task.run(p, rx).await, "Connection closed"),
                 Target::Local(s) => (task.run_local(&s, rx).await, "The shell has ended"),
             };
             let why = match result {
@@ -247,7 +247,7 @@ impl Task {
         }
     }
 
-    async fn run(&self, profile: &Profile, mut rx: mpsc::UnboundedReceiver<Cmd>) -> Result<()> {
+    async fn run(&self, profile: Profile, mut rx: mpsc::UnboundedReceiver<Cmd>) -> Result<()> {
         let (shared, wake) = (self.shared.clone(), self.wake.clone());
         let ask = Arc::new(move |a| {
             let mut s = shared.lock().unwrap();
@@ -259,10 +259,12 @@ impl Task {
             wake();
         });
         let conn = tokio::select! {
-            c = Connection::open(profile, ask) => Arc::new(c?),
+            c = Connection::open(&profile, ask) => Arc::new(c?),
             // The tab was closed while connecting.
             _ = async { while !rx.is_closed() || !rx.is_empty() { tokio::time::sleep(Duration::from_millis(200)).await } } => return Ok(()),
         };
+        // With it the password, which isn't needed any more.
+        drop(profile);
         let _windows = Windows(conn.clone());
         let WindowSize { num_cols, num_lines, .. } = *self.size.lock().unwrap();
         let (mut out, input) = conn.shell(num_cols.into(), num_lines.into()).await?;

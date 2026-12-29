@@ -163,6 +163,14 @@ impl Look {
     }
 }
 
+/// A field for a password must not keep what was typed for undoing.
+pub fn forget_typing(ctx: &egui::Context, field: egui::Id) {
+    if let Some(mut state) = egui::text_edit::TextEditState::load(ctx, field) {
+        state.clear_undoer();
+        state.store(ctx, field);
+    }
+}
+
 /// Puts a dialog above another open one. A dialog that was shown before would
 /// come back at its old place below.
 pub fn raise(ctx: &egui::Context, id: &str) {
