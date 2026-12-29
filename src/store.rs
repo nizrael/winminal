@@ -100,6 +100,63 @@ pub struct Store {
     pub settings: Settings,
 }
 
+/// A session that was open when the program ended.
+#[derive(Serialize, Deserialize)]
+pub struct OpenSession {
+    /// Without the password.
+    pub saved: Saved,
+    /// Name of a shell of this computer.
+    #[serde(default)]
+    pub shell: Option<String>,
+    #[serde(default)]
+    pub active: bool,
+}
+
+/// Makes this window the one that remembers its sessions. With `wait` the
+/// window before this one may still be closing.
+pub fn lock_sessions(wait: bool) -> Option<std::fs::File> {
+    std::fs::create_dir_all(dir()).ok()?;
+    let f = std::fs::File::options().create(true).truncate(false).write(true).open(dir().join("sessions.lock")).ok()?;
+    for _ in 0..if wait { 50 } else { 1 } {
+        if f.try_lock().is_ok() {
+            return Some(f);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(if wait { 100 } else { 0 }));
+    }
+    None
+}
+
+/// A damaged list is only worth starting anew.
+pub fn load_sessions() -> Vec<OpenSession> {
+    std::fs::read(dir().join("sessions.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+}
+
+pub fn save_sessions(list: &[OpenSession]) -> Result<(), String> {
+    write("sessions.json", &list).map_err(|e| e.to_string())
+}
+
+/// Written aside first, so that a crash can't leave half a file.
+fn write(name: &str, value: &impl Serialize) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir())?;
+    let tmp = dir().join(format!("{name}.new"));
+    std::fs::write(&tmp, serde_json::to_vec_pretty(value)?)?;
+    std::fs::rename(tmp, dir().join(name))
+}
+
+/// Argument of a program that takes over from one that is closing.
+pub const RESTARTED: &str = "--restarted";
+
+/// Asks Windows to start the program again after it had to restart the
+/// computer, for an update for example.
+pub fn restart_with_windows() {
+    #[cfg(windows)]
+    unsafe {
+        use windows_sys::Win32::System::Recovery::*;
+        let args: Vec<u16> = RESTARTED.encode_utf16().chain([0]).collect();
+        RegisterApplicationRestart(args.as_ptr(), RESTART_NO_CRASH | RESTART_NO_HANG);
+    }
+}
+
 pub fn dir() -> PathBuf {
     let base = if cfg!(windows) { "APPDATA" } else { "XDG_CONFIG_HOME" };
     std::env::var_os(base).map(PathBuf::from).unwrap_or_else(std::env::temp_dir).join("Winminal")
@@ -116,13 +173,7 @@ impl Store {
     }
 
     pub fn save(&self) -> Result<(), String> {
-        let write = || -> std::io::Result<()> {
-            std::fs::create_dir_all(dir())?;
-            let tmp = dir().join("winminal.json.new");
-            std::fs::write(&tmp, serde_json::to_vec_pretty(self)?)?;
-            std::fs::rename(tmp, dir().join("winminal.json"))
-        };
-        write().map_err(|e| e.to_string())
+        write("winminal.json", self).map_err(|e| e.to_string())
     }
 }
 

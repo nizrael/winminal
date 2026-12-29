@@ -25,8 +25,10 @@ pub enum Cmd {
     Upload(Vec<PathBuf>),
 }
 
-#[derive(Clone, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Status {
+    /// Listed from the last time, never started.
+    Idle,
     Connecting,
     Open,
     Closed(String),
@@ -111,26 +113,15 @@ pub struct Session {
 }
 
 impl Session {
+    /// A session of the last time, not connected.
+    pub fn idle(local: bool, scrollback: usize, theme: usize) -> Self {
+        Self::new(local, Status::Idle, scrollback, theme, Arc::new(|| {})).0
+    }
+
     pub fn start(rt: &tokio::runtime::Handle, target: impl Into<Target>, scrollback: usize, theme: usize, wake: Wake) -> Self {
         let target = target.into();
         let local = matches!(target, Target::Local(_));
-        let (tx, rx) = mpsc::unbounded_channel();
-        let shared = Arc::new(Mutex::new(Shared {
-            status: Status::Connecting,
-            title: String::new(),
-            asks: VecDeque::new(),
-            replace: VecDeque::new(),
-            transfers: vec![],
-            notice: None,
-            load: if local { Load::Unknown } else { Load::Waiting },
-        }));
-        let size = Arc::new(Mutex::new(WindowSize { num_lines: 24, num_cols: 80, cell_width: 8, cell_height: 16 }));
-        let proxy = Proxy { tx: tx.downgrade(), shared: shared.clone(), size: size.clone(), theme };
-        // A server must not be able to change the clipboard on its own.
-        let config = Config { scrolling_history: scrollback, osc52: Osc52::Disabled, ..Default::default() };
-        let term = Arc::new(FairMutex::new(Term::new(config, &TermSize::new(80, 24), proxy)));
-        let (watched, watch_rx) = watch::channel(false);
-        let task = Task { watched: watch_rx, term: term.clone(), shared: shared.clone(), size: size.clone(), wake: wake.clone() };
+        let (me, task, rx) = Self::new(local, Status::Connecting, scrollback, theme, wake.clone());
         rt.spawn(async move {
             let shared = task.shared.clone();
             let (result, end) = match target {
@@ -144,7 +135,28 @@ impl Session {
             shared.lock().unwrap().status = Status::Closed(why);
             wake();
         });
-        Self { local, term, shared, size, tx, watched }
+        me
+    }
+
+    fn new(local: bool, status: Status, scrollback: usize, theme: usize, wake: Wake) -> (Self, Task, mpsc::UnboundedReceiver<Cmd>) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let shared = Arc::new(Mutex::new(Shared {
+            status,
+            title: String::new(),
+            asks: VecDeque::new(),
+            replace: VecDeque::new(),
+            transfers: vec![],
+            notice: None,
+            load: if local { Load::Unknown } else { Load::Waiting },
+        }));
+        let size = Arc::new(Mutex::new(WindowSize { num_lines: 24, num_cols: 80, cell_width: 8, cell_height: 16 }));
+        let proxy = Proxy { tx: tx.downgrade(), shared: shared.clone(), size: size.clone(), theme };
+        // A server must not be able to change the clipboard on its own.
+        let config = Config { scrolling_history: scrollback, osc52: Osc52::Disabled, ..Default::default() };
+        let term = Arc::new(FairMutex::new(Term::new(config, &TermSize::new(80, 24), proxy)));
+        let (watched, watch_rx) = watch::channel(false);
+        let task = Task { watched: watch_rx, term: term.clone(), shared: shared.clone(), size: size.clone(), wake };
+        (Self { local, term, shared, size, tx, watched }, task, rx)
     }
 
     /// Whether anyone is looking at the load of the server.

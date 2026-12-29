@@ -3,37 +3,96 @@ use eframe::egui::{self, Align2, Color32, CornerRadius, FontId, Margin, Pos2, Re
 use eframe::egui_glow::{CallbackFn, ShaderVersion};
 use eframe::glow::{self, HasContext as _};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
 const fn white(a: u8) -> Color32 {
     Color32::from_rgba_premultiplied(a, a, a, a)
 }
 
-pub const ACCENT: Color32 = Color32::from_rgb(0x8a, 0xb4, 0xff);
-pub const TEXT: Color32 = Color32::from_rgb(0xe8, 0xec, 0xf4);
-pub const MUTED: Color32 = Color32::from_rgb(0xab, 0xb5, 0xc8);
-pub const DANGER: Color32 = Color32::from_rgb(0xff, 0x8f, 0x98);
-pub const OK: Color32 = Color32::from_rgb(0x6f, 0xdc, 0x9a);
-pub const BUSY: Color32 = Color32::from_rgb(0xf4, 0xc9, 0x6b);
-const GLASS: Color32 = white(14);
-const EDGE: Color32 = white(34);
-const CARD: Color32 = white(18);
-const HOVER: Color32 = white(36);
-/// The title bar and the darkest part of the backdrop.
-const BASE: [u8; 3] = [0x12, 0x16, 0x26];
-/// Tint of dialogs, laid over what is blurred behind them.
-const TINT: Color32 = Color32::from_rgb(0x2c, 0x34, 0x54);
+const fn black(a: u8) -> Color32 {
+    Color32::from_black_alpha(a)
+}
+
+const fn hex(v: u32) -> Color32 {
+    Color32::from_rgb((v >> 16) as u8, (v >> 8) as u8, v as u8)
+}
+
+/// Colors of the whole window, one set for each of `view::THEMES`.
+pub struct Palette {
+    light: bool,
+    pub accent: Color32,
+    on_accent: Color32,
+    pub text: Color32,
+    pub muted: Color32,
+    pub danger: Color32,
+    pub ok: Color32,
+    pub busy: Color32,
+    glass: Color32,
+    edge: Color32,
+    strong_edge: Color32,
+    card: Color32,
+    hover: Color32,
+    /// The empty part of gauges.
+    pub track: Color32,
+    /// Behind typed text.
+    field: Color32,
+    select: Color32,
+    menu: Color32,
+    /// The title bar and the darkest part of the backdrop.
+    base: [u8; 3],
+    /// Tint of dialogs, laid over what is blurred behind them.
+    tint: Color32,
+    /// Soft lights of the backdrop, in the corners.
+    lights: [[f32; 3]; 4],
+}
+
+const DARK: Palette = Palette {
+    light: false,
+    accent: hex(0x8ab4ff), on_accent: hex(0x0d1830), text: hex(0xe8ecf4), muted: hex(0xabb5c8),
+    danger: hex(0xff8f98), ok: hex(0x6fdc9a), busy: hex(0xf4c96b),
+    glass: white(14), edge: white(34), strong_edge: white(60), card: white(18), hover: white(36), track: white(28),
+    field: black(80), select: hex(0x3d5a9c), menu: hex(0x252c45),
+    base: [0x12, 0x16, 0x26], tint: hex(0x2c3454),
+    lights: [[74.0, 72.0, 170.0], [20.0, 104.0, 128.0], [112.0, 52.0, 122.0], [32.0, 66.0, 140.0]],
+};
+
+static PALETTES: [Palette; crate::view::THEMES.len()] = [
+    DARK,
+    // Black and gray around the black terminal.
+    Palette {
+        menu: hex(0x262626), base: [0x10, 0x10, 0x10], tint: hex(0x303030), select: hex(0x3f4f70),
+        lights: [[62.0, 62.0, 66.0], [48.0, 48.0, 52.0], [40.0, 40.0, 44.0], [30.0, 30.0, 34.0]],
+        ..DARK
+    },
+    Palette {
+        light: true,
+        accent: hex(0x2f6fd6), on_accent: Color32::WHITE, text: hex(0x1f2733), muted: hex(0x525c6e),
+        danger: hex(0xb3261e), ok: hex(0x17703c), busy: hex(0x8a5c00),
+        glass: white(110), edge: black(34), strong_edge: black(70), card: white(120), hover: white(215), track: black(30),
+        field: white(190), select: hex(0xb9d3fb), menu: hex(0xf8f9fc),
+        base: [0xe9, 0xed, 0xf5], tint: hex(0xf6f8fc),
+        lights: [[176.0, 184.0, 246.0], [160.0, 220.0, 232.0], [236.0, 190.0, 232.0], [176.0, 206.0, 250.0]],
+    },
+];
+
+static THEME: AtomicUsize = AtomicUsize::new(0);
+
+pub fn pal() -> &'static Palette {
+    &PALETTES[THEME.load(Relaxed)]
+}
+
 pub const GAP: i8 = 10;
 pub const RADIUS: u8 = 14;
 
 /// A pane of glass on the backdrop. The backdrop is smooth already, so there
 /// is nothing to blur here.
 pub fn glass() -> egui::Frame {
-    egui::Frame::new().fill(GLASS).stroke(Stroke::new(1.0, EDGE)).corner_radius(RADIUS)
+    egui::Frame::new().fill(pal().glass).stroke(Stroke::new(1.0, pal().edge)).corner_radius(RADIUS)
 }
 
 /// The edge of a pane whose content is painted by someone else.
 pub fn edge(p: &egui::Painter, rect: Rect) {
-    p.rect_stroke(rect, RADIUS, Stroke::new(1.0, EDGE), StrokeKind::Inside);
+    p.rect_stroke(rect, RADIUS, Stroke::new(1.0, pal().edge), StrokeKind::Inside);
 }
 
 pub struct Look {
@@ -45,11 +104,9 @@ pub struct Look {
 }
 
 impl Look {
-    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        style(&cc.egui_ctx);
+    pub fn new(cc: &eframe::CreationContext<'_>, theme: usize) -> Self {
         fonts(&cc.egui_ctx);
-        // The title bar; also makes the blur behind the window a dark one.
-        cc.egui_ctx.send_viewport_cmd(egui::ViewportCommand::SetTheme(egui::SystemTheme::Dark));
+        apply(&cc.egui_ctx, theme);
         Self {
             backdrop: cc.egui_ctx.load_texture("backdrop", backdrop(), egui::TextureOptions::LINEAR),
             blur: cc.gl.as_ref().and_then(|gl| Blur::new(gl)).map(Arc::new),
@@ -58,13 +115,18 @@ impl Look {
         }
     }
 
+    pub fn set_theme(&mut self, ctx: &egui::Context, theme: usize) {
+        apply(ctx, theme);
+        self.backdrop.set(backdrop(), egui::TextureOptions::LINEAR);
+    }
+
     /// Windows 11 blurs the desktop behind the window, also under the title bar.
     /// Older versions show it as it is.
     pub fn set_transparent(&self, _on: bool) {
         #[cfg(windows)]
         if let Some(window) = self.window {
             use windows_sys::Win32::Graphics::Dwm::*;
-            let solid = u32::from_le_bytes([BASE[0], BASE[1], BASE[2], 0]);
+            let solid = u32::from_le_bytes([pal().base[0], pal().base[1], pal().base[2], 0]);
             let kind = if _on { DWMSBT_TRANSIENTWINDOW } else { DWMSBT_NONE } as u32;
             let caption = if _on { DWMWA_COLOR_DEFAULT } else { solid };
             for (what, value) in [(DWMWA_SYSTEMBACKDROP_TYPE, kind), (DWMWA_CAPTION_COLOR, caption)] {
@@ -82,7 +144,7 @@ impl Look {
 
     /// Shows a dialog; true when it was dismissed with Escape or a click outside.
     pub fn modal(&self, ctx: &egui::Context, id: &str, title: &str, content: impl FnOnce(&mut egui::Ui)) -> bool {
-        let modal = egui::Modal::new(egui::Id::unique(id)).frame(egui::Frame::NONE).backdrop_color(Color32::from_black_alpha(70));
+        let modal = egui::Modal::new(egui::Id::unique(id)).frame(egui::Frame::NONE).backdrop_color(black(if pal().light { 36 } else { 70 }));
         let r = modal.show(ctx, |ui| {
             // The glass goes below the content, but its size is known only after.
             let below = ui.painter().add(Shape::Noop);
@@ -95,29 +157,36 @@ impl Look {
             let shadow = egui::Shadow { offset: [0, 10], blur: 36, spread: 0, color: Color32::from_black_alpha(80) };
             let pane = match &self.blur {
                 Some(b) => b.shape(rect),
-                None => Shape::rect_filled(rect, RADIUS, TINT),
+                None => Shape::rect_filled(rect, RADIUS, pal().tint),
             };
-            let line = Shape::Rect(egui::epaint::RectShape::stroke(rect, RADIUS, Stroke::new(1.0, EDGE), StrokeKind::Inside));
+            let line = Shape::Rect(egui::epaint::RectShape::stroke(rect, RADIUS, Stroke::new(1.0, pal().edge), StrokeKind::Inside));
             ui.painter().set(below, Shape::Vec(vec![shadow.as_shape(rect, RADIUS).into(), pane, line]));
         });
         r.should_close()
     }
 }
 
-/// Soft lights on a dark base, a little noise against visible color steps.
+fn apply(ctx: &egui::Context, theme: usize) {
+    THEME.store(theme.min(PALETTES.len() - 1), Relaxed);
+    // The title bar; also the color of the blur behind the window.
+    ctx.send_viewport_cmd(egui::ViewportCommand::SetTheme(if pal().light { egui::SystemTheme::Light } else { egui::SystemTheme::Dark }));
+    style(ctx);
+}
+
+/// Soft lights on a plain base, a little noise against visible color steps.
 fn backdrop() -> egui::ColorImage {
     let (w, h) = (320usize, 200usize);
     let lights = [
-        ([0.02, 0.0], 0.75, [74.0, 72.0, 170.0]),
-        ([1.0, 0.95], 0.8, [20.0, 104.0, 128.0]),
-        ([0.85, 0.0], 0.5, [112.0, 52.0, 122.0]),
-        ([0.2, 1.05], 0.5, [32.0, 66.0, 140.0]),
+        ([0.02, 0.0], 0.75),
+        ([1.0, 0.95], 0.8),
+        ([0.85, 0.0], 0.5),
+        ([0.2, 1.05], 0.5),
     ];
     let mut noise = 0x2545_f491u32;
     let pixels = (0..w * h).map(|i| {
         let (x, y) = ((i % w) as f32 / w as f32, (i / w) as f32 / h as f32);
-        let mut c = BASE.map(f32::from);
-        for ([lx, ly], r, rgb) in lights {
+        let mut c = pal().base.map(f32::from);
+        for (([lx, ly], r), rgb) in lights.into_iter().zip(pal().lights) {
             let d = ((x - lx).powi(2) + (y - ly).powi(2)).sqrt() / r;
             let k = (1.0 - d).clamp(0.0, 1.0);
             let k = k * k * (3.0 - 2.0 * k) * 0.55;
@@ -153,6 +222,7 @@ uniform sampler2D behind;
 uniform vec4 area;
 uniform vec4 pane;
 uniform float radius;
+uniform float light;
 uniform vec4 tint;
 void main() {
     vec2 uv = (gl_FragCoord.xy - area.xy) / area.zw;
@@ -170,8 +240,13 @@ void main() {
     float dist = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - radius;
     float a = clamp(0.5 - dist, 0.0, 1.0);
     vec3 c = sum / total;
-    // White text has to stay readable over a light terminal.
-    c *= min(1.0, 0.36 / max(dot(c, vec3(0.3, 0.6, 0.1)), 0.01));
+    // Text has to stay readable, white over a light terminal and black over a dark one.
+    float l = dot(c, vec3(0.3, 0.6, 0.1));
+    if (light > 0.5) {
+        c = 1.0 - (1.0 - c) * min(1.0, 0.25 / max(1.0 - l, 0.01));
+    } else {
+        c *= min(1.0, 0.36 / max(l, 0.01));
+    }
     COLOR = vec4(mix(c, tint.rgb, tint.a) * a, a);
 }";
 
@@ -248,8 +323,9 @@ impl Blur {
             gl.uniform_4_f32(at("area").as_ref(), x as f32, y as f32, w as f32, h as f32);
             gl.uniform_4_f32(at("pane").as_ref(), v.left_px as f32, v.from_bottom_px as f32, v.width_px as f32, v.height_px as f32);
             gl.uniform_1_f32(at("radius").as_ref(), RADIUS as f32 * info.pixels_per_point);
-            let [r, g, b, _] = TINT.to_normalized_gamma_f32();
-            gl.uniform_4_f32(at("tint").as_ref(), r, g, b, 0.5);
+            gl.uniform_1_f32(at("light").as_ref(), pal().light as u8 as f32);
+            let [r, g, b, _] = pal().tint.to_normalized_gamma_f32();
+            gl.uniform_4_f32(at("tint").as_ref(), r, g, b, if pal().light { 0.75 } else { 0.5 });
             gl.bind_vertex_array(Some(self.vao));
             gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
             gl.bind_vertex_array(None);
@@ -275,12 +351,32 @@ impl Look {
 }
 
 pub fn primary(text: &str) -> egui::Button<'_> {
-    let text = RichText::new(text).color(Color32::from_rgb(0x0d, 0x18, 0x30)).strong();
-    egui::Button::new(text).fill(ACCENT).stroke(Stroke::new(1.0, white(60))).min_size(vec2(120.0, 38.0))
+    let text = RichText::new(text).color(pal().on_accent).strong();
+    egui::Button::new(text).fill(pal().accent).stroke(Stroke::new(1.0, pal().strong_edge)).min_size(vec2(120.0, 38.0))
 }
 
 pub fn secondary(text: &str) -> egui::Button<'_> {
     egui::Button::new(text).min_size(vec2(100.0, 38.0))
+}
+
+/// A button with a second one attached to it, as one shape. Each comes with a
+/// tooltip. Tells which of them was clicked.
+pub fn split_button(ui: &mut egui::Ui, main: (&str, &str), extra: Option<(&str, &str)>) -> (bool, bool) {
+    const R: u8 = 10;
+    let left = if extra.is_some() { CornerRadius { nw: R, sw: R, ne: 0, se: 0 } } else { CornerRadius::same(R) };
+    let right = CornerRadius { nw: 0, sw: 0, ne: R, se: R };
+    // As wide as needed, so that a row breaks only between whole buttons.
+    let width = |text: &str, size| ui.painter().layout_no_wrap(text.to_owned(), FontId::proportional(size), pal().text).size().x + 24.0;
+    let widths = (width(main.0, 14.0), extra.map_or(0.0, |e| width(e.0, 12.5)));
+    let (rect, _) = ui.allocate_exact_size(vec2(widths.0 + widths.1, 34.0), egui::Sense::hover());
+    let mut part = |area: Rect, text: RichText, tip: &str, round| {
+        ui.put(area, egui::Button::new(text).corner_radius(round).min_size(area.size())).on_hover_text(tip).clicked()
+    };
+    let cut = rect.left() + widths.0;
+    let first = part(rect.with_max_x(cut), RichText::new(main.0), main.1, left);
+    // The edges in the middle lie on each other.
+    let second = extra.is_some_and(|e| part(rect.with_min_x(cut - 1.0), RichText::new(e.0).size(12.5).color(pal().muted), e.1, right));
+    (first, second)
 }
 
 /// Up to three characters that stand for a server on its icon.
@@ -313,7 +409,7 @@ pub fn avatar(p: &egui::Painter, rect: Rect, title: &str, strong: bool) {
     let c = hue(title);
     p.rect_filled(rect, 12.0, c.gamma_multiply(if strong { 0.5 } else { 0.24 }));
     p.rect_stroke(rect, 12.0, Stroke::new(1.0, c.gamma_multiply(if strong { 1.0 } else { 0.45 })), StrokeKind::Inside);
-    p.text(rect.center(), Align2::CENTER_CENTER, initials(title), FontId::proportional(rect.height() * 0.36), Color32::WHITE);
+    p.text(rect.center(), Align2::CENTER_CENTER, initials(title), FontId::proportional(rect.height() * 0.36), if pal().light { pal().text } else { Color32::WHITE });
 }
 
 #[derive(Clone, Copy)]
@@ -329,12 +425,12 @@ pub fn icon_button(ui: &mut egui::Ui, icon: Icon, active: bool, hint: &str) -> b
     let rect = Rect::from_center_size(row.center(), vec2(46.0, 46.0));
     let p = ui.painter();
     if active || resp.hovered() {
-        p.rect_filled(rect, 12.0, if active { HOVER } else { CARD });
+        p.rect_filled(rect, 12.0, if active { pal().hover } else { pal().card });
     }
     if active {
         marker(p, row);
     }
-    let line = Stroke::new(1.7, if active || resp.hovered() { TEXT } else { MUTED });
+    let line = Stroke::new(1.7, if active || resp.hovered() { pal().text } else { pal().muted });
     let at = |x: f32, y: f32| rect.center() + vec2(x, y);
     match icon {
         Icon::Home => {
@@ -342,7 +438,7 @@ pub fn icon_button(ui: &mut egui::Ui, icon: Icon, active: bool, hint: &str) -> b
             p.line(vec![at(-7.0, -2.0), at(-7.0, 9.0), at(7.0, 9.0), at(7.0, -2.0)], line);
         }
         Icon::Update => {
-            let line = Stroke::new(1.9, ACCENT);
+            let line = Stroke::new(1.9, pal().accent);
             p.line_segment([at(0.0, -9.0), at(0.0, 4.0)], line);
             p.line(vec![at(-5.0, -1.0), at(0.0, 4.0), at(5.0, -1.0)], line);
             p.line(vec![at(-9.0, 5.0), at(-9.0, 9.0), at(9.0, 9.0), at(9.0, 5.0)], line);
@@ -363,7 +459,7 @@ pub fn icon_button(ui: &mut egui::Ui, icon: Icon, active: bool, hint: &str) -> b
 /// Marks the open page at the left edge of the side bar.
 fn marker(p: &egui::Painter, row: Rect) {
     let r = Rect::from_center_size(pos2(row.left() + 1.5, row.center().y), vec2(3.0, 22.0));
-    p.rect_filled(r, 1.5, ACCENT);
+    p.rect_filled(r, 1.5, pal().accent);
 }
 
 /// A tooltip to the right, so that it doesn't cover the icons below.
@@ -398,17 +494,17 @@ pub fn session_icon(ui: &mut egui::Ui, s: &SessionIcon<'_>) -> Clicked {
     let hovered = resp.hovered() || close.hovered();
     let p = ui.painter();
     if hovered && !s.active {
-        p.rect_filled(tile.expand(2.0), 14.0, CARD);
+        p.rect_filled(tile.expand(2.0), 14.0, pal().card);
     }
     avatar(p, tile, s.title, s.active);
     if s.active {
         marker(p, row.with_max_y(tile.bottom() + 2.0));
     }
     let dot = tile.right_bottom() - vec2(4.0, 4.0);
-    p.circle_filled(dot, 6.0, Color32::from_rgb(BASE[0], BASE[1], BASE[2]));
+    p.circle_filled(dot, 6.0, Color32::from_rgb(pal().base[0], pal().base[1], pal().base[2]));
     p.circle_filled(dot, 4.0, s.dot);
     let caption = |text: String, width: f32| {
-        let color = if s.active { TEXT } else { MUTED };
+        let color = if s.active { pal().text } else { pal().muted };
         let mut job = egui::text::LayoutJob::simple_singleline(text, FontId::proportional(11.0), color);
         job.wrap = egui::text::TextWrapping::truncate_at_width(width);
         p.layout_job(job)
@@ -419,12 +515,12 @@ pub fn session_icon(ui: &mut egui::Ui, s: &SessionIcon<'_>) -> Clicked {
     let name = caption(s.title.to_owned(), row.width() - extra - 4.0);
     let left = pos2(row.center().x - (name.size().x + extra) / 2.0, tile.bottom() + 4.0);
     let end = left + vec2(name.size().x, 0.0);
-    p.galley(left, name, TEXT);
+    p.galley(left, name, pal().text);
     if let Some(g) = number {
-        p.galley(end, g, TEXT);
+        p.galley(end, g, pal().text);
     }
     if hovered {
-        p.circle_filled(x.center(), 9.0, if close.hovered() { DANGER } else { Color32::from_rgb(0x46, 0x4e, 0x66) });
+        p.circle_filled(x.center(), 9.0, if close.hovered() { pal().danger } else { Color32::from_rgb(0x46, 0x4e, 0x66) });
         cross(p, x.center(), if close.hovered() { Color32::BLACK } else { Color32::WHITE });
     }
     let result = if close.clicked() || resp.middle_clicked() {
@@ -436,7 +532,7 @@ pub fn session_icon(ui: &mut egui::Ui, s: &SessionIcon<'_>) -> Clicked {
     };
     beside(&resp, |ui| {
         ui.label(RichText::new(s.title).strong());
-        ui.label(RichText::new(s.address).color(MUTED));
+        ui.label(RichText::new(s.address).color(pal().muted));
         ui.colored_label(s.dot, s.state);
     });
     result
@@ -457,12 +553,12 @@ pub enum Card {
 pub fn card(ui: &mut egui::Ui, i: usize, title: &str, address: &str) -> Option<Card> {
     let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 66.0), egui::Sense::click());
     let hovered = resp.contains_pointer();
-    ui.painter().rect_filled(rect, RADIUS, if hovered { HOVER } else { CARD });
+    ui.painter().rect_filled(rect, RADIUS, if hovered { pal().hover } else { pal().card });
     edge(ui.painter(), rect);
     avatar(ui.painter(), Rect::from_min_size(rect.min + vec2(11.0, 11.0), vec2(44.0, 44.0)), title, hovered);
     let p = ui.painter().with_clip_rect(rect.with_max_x(rect.right() - 160.0));
-    p.text(rect.min + vec2(69.0, 13.0), Align2::LEFT_TOP, title, FontId::proportional(16.0), TEXT);
-    p.text(rect.min + vec2(69.0, 37.0), Align2::LEFT_TOP, address, FontId::proportional(13.0), MUTED);
+    p.text(rect.min + vec2(69.0, 13.0), Align2::LEFT_TOP, title, FontId::proportional(16.0), pal().text);
+    p.text(rect.min + vec2(69.0, 37.0), Align2::LEFT_TOP, address, FontId::proportional(13.0), pal().muted);
     let mut action = resp.clicked().then_some(Card::Connect);
     let inner = egui::UiBuilder::new().id_salt(i).max_rect(rect.shrink(14.0)).layout(egui::Layout::right_to_left(egui::Align::Center));
     let mut ui = ui.new_child(inner);
@@ -476,7 +572,7 @@ pub fn card(ui: &mut egui::Ui, i: usize, title: &str, address: &str) -> Option<C
 }
 
 fn style(ctx: &egui::Context) {
-    ctx.set_theme(egui::Theme::Dark);
+    ctx.set_theme(if pal().light { egui::Theme::Light } else { egui::Theme::Dark });
     ctx.all_styles_mut(|s| {
         s.spacing.button_padding = vec2(12.0, 6.0);
         s.spacing.item_spacing = vec2(8.0, 6.0);
@@ -489,22 +585,22 @@ fn style(ctx: &egui::Context) {
             }
         }
         let v = &mut s.visuals;
-        v.override_text_color = Some(TEXT);
+        v.override_text_color = Some(pal().text);
         // Menus and tooltips.
-        v.window_fill = Color32::from_rgba_unmultiplied(0x25, 0x2c, 0x45, 0xf4);
-        v.window_stroke = Stroke::new(1.0, EDGE);
+        v.window_fill = pal().menu.gamma_multiply(0.96);
+        v.window_stroke = Stroke::new(1.0, pal().edge);
         v.menu_corner_radius = CornerRadius::same(12);
         v.popup_shadow = egui::Shadow { offset: [0, 6], blur: 20, spread: 0, color: Color32::from_black_alpha(90) };
         // Blinking would redraw the window for nothing.
         v.text_cursor.blink = false;
-        v.extreme_bg_color = Color32::from_black_alpha(80);
-        v.selection.bg_fill = Color32::from_rgb(0x3d, 0x5a, 0x9c);
-        v.selection.stroke = Stroke::new(1.0, ACCENT);
+        v.extreme_bg_color = pal().field;
+        v.selection.bg_fill = pal().select;
+        v.selection.stroke = Stroke::new(1.0, pal().accent);
         for (w, fill, edge) in [
-            (&mut v.widgets.inactive, CARD, EDGE),
-            (&mut v.widgets.hovered, HOVER, white(60)),
-            (&mut v.widgets.active, HOVER, white(60)),
-            (&mut v.widgets.open, HOVER, white(60)),
+            (&mut v.widgets.inactive, pal().card, pal().edge),
+            (&mut v.widgets.hovered, pal().hover, pal().strong_edge),
+            (&mut v.widgets.active, pal().hover, pal().strong_edge),
+            (&mut v.widgets.open, pal().hover, pal().strong_edge),
         ] {
             w.weak_bg_fill = fill;
             w.bg_fill = fill;
@@ -561,6 +657,19 @@ fn fonts(ctx: &egui::Context) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn colors_are_readable() {
+        for p in &PALETTES {
+            let [r, g, b] = p.base;
+            let base = Color32::from_rgb(r, g, b);
+            for (what, c, bg) in [("text", p.text, base), ("muted", p.muted, base), ("danger", p.danger, base), ("ok", p.ok, base), ("busy", p.busy, base),
+                ("menu", p.muted, p.menu), ("dialog", p.muted, p.tint), ("button", p.on_accent, p.accent), ("selected", p.text, p.select)] {
+                let k = crate::view::contrast(c, bg);
+                assert!(k >= 4.5, "{what} on {base:?}: {k}");
+            }
+        }
+    }
 
     #[test]
     fn initials_are_short() {

@@ -27,14 +27,17 @@ Every step ends with tests and its own commit.
 - [x] On Windows: speed of X11 windows with compression
 - [x] On Windows: minimizing to the right screen
 - [x] No blinking of the taskbar button after moving to another screen
-- [ ] On Windows: the new icon
+- [x] Themes for the whole window, not only the terminal
+- [x] Open sessions are remembered
+- [ ] On Windows: the new icon, sessions after a restart of Windows
 - [ ] Fix what is found
 
 ## Local sessions
 
 - [x] PowerShell (all installed versions), Command Prompt, WSL
 - [x] Administrator rights in a separate window
-- [ ] On Windows: check all of this
+- [x] On Windows: PowerShell, administrator window
+- [ ] On Windows: WSL
 
 ## Stage 3. Port forwarding
 

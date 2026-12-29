@@ -1,5 +1,5 @@
 //! The strip below the terminal that shows the load of the server.
-use crate::look::{ACCENT, BUSY, DANGER, MUTED, TEXT};
+use crate::look::pal;
 use crate::stats::{Stats, share};
 use eframe::egui::{self, Align2, Color32, FontId, Rect, RichText, pos2, vec2};
 
@@ -31,14 +31,14 @@ pub fn bar(ui: &mut egui::Ui, stats: Option<&Stats>) {
 
 fn color(share: f32) -> Color32 {
     match share {
-        0.9.. => DANGER,
-        0.75.. => BUSY,
-        _ => ACCENT,
+        0.9.. => pal().danger,
+        0.75.. => pal().busy,
+        _ => pal().accent,
     }
 }
 
 fn gauge(p: &egui::Painter, rect: Rect, share: f32) {
-    p.rect_filled(rect, 2.5, Color32::from_white_alpha(28));
+    p.rect_filled(rect, 2.5, pal().track);
     let fill = rect.with_max_x(rect.left() + rect.width() * share.clamp(0.0, 1.0));
     p.rect_filled(fill, 2.5, color(share));
 }
@@ -47,7 +47,7 @@ fn gauge(p: &egui::Painter, rect: Rect, share: f32) {
 fn item(ui: &mut egui::Ui, name: &str, share: Option<f32>, text: &str, details: impl FnOnce(&mut egui::Ui)) -> bool {
     const GAUGE: f32 = 38.0;
     let lay = |s: &str, c| ui.painter().layout_no_wrap(s.to_owned(), FontId::proportional(12.5), c);
-    let (name, text) = (lay(name, MUTED), lay(text, TEXT));
+    let (name, text) = (lay(name, pal().muted), lay(text, pal().text));
     let width = name.size().x + 7.0 + GAUGE + 7.0 + text.size().x;
     if width > ui.available_width() {
         return false;
@@ -56,9 +56,9 @@ fn item(ui: &mut egui::Ui, name: &str, share: Option<f32>, text: &str, details: 
     let y = rect.center().y;
     let x = rect.left() + name.size().x + 7.0;
     let p = ui.painter();
-    p.galley(pos2(rect.left(), y - name.size().y / 2.0), name, MUTED);
+    p.galley(pos2(rect.left(), y - name.size().y / 2.0), name, pal().muted);
     gauge(p, Rect::from_min_max(pos2(x, y - 2.5), pos2(x + GAUGE, y + 2.5)), share.unwrap_or(0.0));
-    p.galley(pos2(x + GAUGE + 7.0, y - text.size().y / 2.0), text, TEXT);
+    p.galley(pos2(x + GAUGE + 7.0, y - text.size().y / 2.0), text, pal().text);
     let mut tip = egui::Tooltip::for_enabled(&resp);
     tip.popup = tip.popup.align(egui::RectAlign::TOP_START);
     tip.gap(8.0).width(420.0).show(|ui| {
@@ -70,7 +70,7 @@ fn item(ui: &mut egui::Ui, name: &str, share: Option<f32>, text: &str, details: 
 
 /// A line of the details: a name, a gauge and a value.
 fn row(ui: &mut egui::Ui, name: &str, part: Option<f32>, value: &str) {
-    ui.add(egui::Label::new(RichText::new(name).color(MUTED)).wrap_mode(egui::TextWrapMode::Extend));
+    ui.add(egui::Label::new(RichText::new(name).color(pal().muted)).wrap_mode(egui::TextWrapMode::Extend));
     let (rect, _) = ui.allocate_exact_size(vec2(if part.is_some() { 110.0 } else { 0.0 }, 14.0), egui::Sense::hover());
     if let Some(s) = part {
         gauge(ui.painter(), Rect::from_center_size(rect.center(), vec2(rect.width(), 5.0)), s);
@@ -100,10 +100,10 @@ fn cpu_details(ui: &mut egui::Ui, s: &Stats) {
     for (i, c) in cores.iter().enumerate() {
         let x = rect.left() + step * i as f32;
         let slot = Rect::from_min_max(pos2(x, rect.top()), pos2(x + step - if step > 6.0 { 4.0 } else { 0.5 }, rect.bottom()));
-        ui.painter().rect_filled(slot, 2.0, Color32::from_white_alpha(22));
+        ui.painter().rect_filled(slot, 2.0, pal().track);
         ui.painter().rect_filled(slot.with_min_y(slot.bottom() - (slot.height() * c).max(1.0)), 2.0, color(*c));
         if step > 20.0 {
-            ui.painter().text(slot.center_top() + vec2(0.0, 2.0), Align2::CENTER_TOP, format!("{:.0}", c * 100.0), FontId::proportional(9.5), TEXT);
+            ui.painter().text(slot.center_top() + vec2(0.0, 2.0), Align2::CENTER_TOP, format!("{:.0}", c * 100.0), FontId::proportional(9.5), pal().text);
         }
     }
 }

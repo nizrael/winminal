@@ -2,7 +2,7 @@
 use crate::import::{self, Found};
 use crate::load;
 use crate::local::{self, Kind, Shell};
-use crate::look::{self, BUSY, Card, Clicked, DANGER, Icon, Look, MUTED, OK, SessionIcon, primary, secondary};
+use crate::look::{self, Card, Clicked, Icon, Look, SessionIcon, pal, primary, secondary};
 use crate::session::{Load, Session, Status, Target};
 use crate::ssh::{Ask, Profile, Screen};
 use crate::store::{self, Saved, Store};
@@ -57,19 +57,23 @@ pub struct App {
     /// A window only for shells, opened with administrator rights by another
     /// one. It leaves the settings alone, which that one may change meanwhile.
     only_shells: bool,
+    /// Held by the window that remembers its sessions; a second one doesn't.
+    memory: Option<std::fs::File>,
+    /// What was written last: the sessions and the visible one.
+    remembered: (Vec<u64>, Option<u64>),
     /// Errors from other threads.
     errors: (mpsc::Sender<String>, mpsc::Receiver<String>),
 }
 
 impl App {
-    pub fn new(cc: &eframe::CreationContext<'_>, rt: tokio::runtime::Handle, admin: Option<String>) -> Self {
+    pub fn new(cc: &eframe::CreationContext<'_>, rt: tokio::runtime::Handle, admin: Option<String>, restarted: bool) -> Self {
         let (mut store, error) = match Store::load() {
             Ok(s) => (s, None),
             Err(e) => (Store::default(), Some(format!("Can't read the settings file, so changes won't be saved: {e}"))),
         };
         store.settings.theme = store.settings.theme.min(view::THEMES.len() - 1);
         store.settings.transparency = store.settings.transparency.min(store::MAX_TRANSPARENCY);
-        let look = Look::new(cc);
+        let look = Look::new(cc, store.settings.theme);
         look.set_transparent(store.settings.transparency > 0);
         let ctx = cc.egui_ctx.clone();
         let updater = Updater::new(rt.clone(), store.settings.check_updates && admin.is_none(), Arc::new(move || ctx.request_repaint()));
@@ -78,7 +82,12 @@ impl App {
             rt, store, broken: error.is_some() || admin.is_some(), tabs: vec![], active: None, next_id: 0, quick: String::new(), quick_port: "22".into(),
             editor: None, delete: None, settings: false, import: None, answers: vec![], error, hidden: false, updater, update: false,
             shells: local::find(), elevated: local::elevated(), only_shells: admin.is_some(), errors: mpsc::channel(),
+            memory: if admin.is_none() { store::lock_sessions(restarted) } else { None }, remembered: Default::default(),
         };
+        if app.memory.is_some() {
+            app.restore();
+            store::restart_with_windows();
+        }
         if let Some(name) = admin
             && let Some(s) = app.shells.iter().find(|s| s.name == name).cloned()
         {
@@ -120,6 +129,52 @@ impl App {
     fn open_shell(&mut self, ctx: &egui::Context, s: Shell) {
         let session = self.run(ctx, s.clone());
         self.add_tab(Saved { name: s.name.clone(), ..Default::default() }, Some(s), session);
+    }
+
+    /// Lists the sessions of the last time. They are connected by hand.
+    fn restore(&mut self) {
+        let mut active = None;
+        for o in store::load_sessions() {
+            let shell = match &o.shell {
+                Some(name) => match self.shells.iter().find(|s| s.name == *name) {
+                    Some(s) => Some(s.clone()),
+                    None => continue,
+                },
+                None => None,
+            };
+            // It may have been changed, and only the list knows the password.
+            let known = self.store.connections.iter().find(|c| c.name == o.saved.name && c.same_target(&o.saved));
+            let saved = known.cloned().unwrap_or(o.saved);
+            let set = &self.store.settings;
+            self.add_tab(saved, shell.clone(), Session::idle(shell.is_some(), set.scrollback, set.theme));
+            if o.active {
+                active = self.active;
+            }
+        }
+        self.active = active;
+        self.remembered = self.sessions_now();
+    }
+
+    fn sessions_now(&self) -> (Vec<u64>, Option<u64>) {
+        (self.tabs.iter().map(|t| t.id).collect(), self.active)
+    }
+
+    /// Writes down the sessions as soon as something changes, so they survive
+    /// whatever ends the program.
+    fn remember(&mut self) {
+        let now = self.sessions_now();
+        if self.memory.is_none() || now == self.remembered {
+            return;
+        }
+        let list = self.tabs.iter().map(|t| store::OpenSession {
+            saved: Saved { secret: None, ..t.saved.clone() },
+            shell: t.shell.as_ref().map(|s| s.name.clone()),
+            active: self.active == Some(t.id),
+        });
+        if let Err(e) = store::save_sessions(&list.collect::<Vec<_>>()) {
+            self.error = Some(format!("Can't remember the open sessions: {e}"));
+        }
+        self.remembered = now;
     }
 
     fn open_as_admin(&self, ctx: &egui::Context, name: String) {
@@ -171,19 +226,21 @@ impl App {
             // Something may have been installed meanwhile.
             self.shells = local::find();
         }
-        ui.add_space(4.0);
         let news = matches!(self.updater.state(), State::Found(_) | State::Loading(..) | State::Failed(..));
         let height = ui.available_height() - (46.0 + 6.0) * if news { 2.0 } else { 1.0 };
         egui::ScrollArea::vertical().max_height(height).auto_shrink([false; 2])
             .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
             .show(ui, |ui| {
+                // Room for the cross at the corner of the first icon.
+                ui.add_space(4.0);
                 for (i, t) in self.tabs.iter().enumerate() {
                     let s = t.session.shared.lock().unwrap();
                     let (dot, state) = match &s.status {
-                        Status::Connecting => (BUSY, "Connecting"),
-                        Status::Open if s.title.is_empty() => (OK, if t.shell.is_some() { "Running" } else { "Connected" }),
-                        Status::Open => (OK, s.title.as_str()),
-                        Status::Closed(why) => (DANGER, why.as_str()),
+                        Status::Connecting => (pal().busy, "Connecting"),
+                        Status::Open if s.title.is_empty() => (pal().ok, if t.shell.is_some() { "Running" } else { "Connected" }),
+                        Status::Open => (pal().ok, s.title.as_str()),
+                        Status::Closed(why) => (pal().danger, why.as_str()),
+                        Status::Idle => (pal().muted, "Not connected"),
                     };
                     let icon = SessionIcon {
                         title: t.saved.title(),
@@ -271,7 +328,7 @@ impl App {
                 }
             });
             if self.store.connections.is_empty() {
-                ui.label(RichText::new("No saved connections yet. Type an address above or press “New…”.").color(MUTED));
+                ui.label(RichText::new("No saved connections yet. Type an address above or press “New…”.").color(pal().muted));
             }
             match action {
                 Some((i, Card::Connect)) => self.connect(&ctx, self.store.connections[i].clone()),
@@ -286,21 +343,15 @@ impl App {
     fn shell_list(&mut self, ui: &mut egui::Ui) {
         let (mut open, mut admin) = (None, None);
         ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 12.0;
             for s in &self.shells {
-                let path = s.program.display().to_string();
-                // Both buttons stay on one line.
-                ui.allocate_ui_with_layout(vec2(0.0, 32.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                    ui.spacing_mut().item_spacing.x = 2.0;
-                    if ui.add(egui::Button::new(&s.name).min_size(vec2(0.0, 32.0))).on_hover_text(path).clicked() {
-                        open = Some(s.clone());
-                    }
-                    if !self.elevated && s.kind != Kind::Wsl {
-                        let b = egui::Button::new(RichText::new("Admin").color(MUTED).size(12.5)).min_size(vec2(0.0, 32.0));
-                        if ui.add(b).on_hover_text(format!("{} with administrator rights, in a window of its own", s.name)).clicked() {
-                            admin = Some(s.name.clone());
-                        }
-                    }
-                });
+                let admin_too = !self.elevated && s.kind != Kind::Wsl;
+                let tip = format!("{} with administrator rights, in a window of its own", s.name);
+                match look::split_button(ui, (&s.name, &s.program.display().to_string()), admin_too.then_some(("Admin", &tip))) {
+                    (true, _) => open = Some(s.clone()),
+                    (_, true) => admin = Some(s.name.clone()),
+                    _ => {}
+                }
             }
         });
         if let Some(s) = open {
@@ -320,7 +371,7 @@ impl App {
         let (mut save, mut cancel) = (false, false);
         let r = self.look.modal(ctx, "editor", if e.index.is_some() { "Edit connection" } else { "New connection" }, |ui| {
             let field = |ui: &mut egui::Ui, label: &str, v: &mut String, hint: &str, secret: bool| {
-                ui.label(RichText::new(label).color(MUTED));
+                ui.label(RichText::new(label).color(pal().muted));
                 ui.add(egui::TextEdit::singleline(v).hint_text(hint).password(secret).desired_width(300.0).margin(Margin::symmetric(8, 6)));
                 ui.end_row();
             };
@@ -379,7 +430,7 @@ impl App {
             ui.label(self.store.connections[i].title());
             ui.add_space(12.0);
             ui.horizontal(|ui| {
-                yes = ui.add(egui::Button::new(RichText::new("Delete").color(DANGER)).min_size(vec2(110.0, 34.0))).clicked();
+                yes = ui.add(egui::Button::new(RichText::new("Delete").color(pal().danger)).min_size(vec2(110.0, 34.0))).clicked();
                 no = ui.add(secondary("Cancel")).clicked();
             });
         });
@@ -402,7 +453,7 @@ impl App {
         let updater = &self.updater;
         let r = self.look.modal(ctx, "settings", "Settings", |ui| {
             egui::Grid::new("settings").num_columns(2).spacing([18.0, 10.0]).show(ui, |ui| {
-                ui.label("Terminal colors");
+                ui.label("Theme");
                 egui::ComboBox::from_id_salt("theme").width(200.0).selected_text(view::THEMES[s.theme].name).show_ui(ui, |ui| {
                     for (i, t) in view::THEMES.iter().enumerate() {
                         ui.selectable_value(&mut s.theme, i, t.name);
@@ -434,7 +485,7 @@ impl App {
             ui.checkbox(&mut s.copy_on_select, "Copy text as soon as it is selected");
             ui.checkbox(&mut s.right_click_paste, "Right click pastes text; Shift + right click opens the menu");
             ui.checkbox(&mut s.server_load, "Show the load of the server below the terminal");
-            ui.label(RichText::new("Scrollback changes apply to new connections.").color(MUTED).small());
+            ui.label(RichText::new("Scrollback changes apply to new connections.").color(pal().muted).small());
             ui.separator();
             ui.checkbox(&mut s.check_updates, "Check for updates at start and once a day");
             ui.horizontal(|ui| {
@@ -457,7 +508,7 @@ impl App {
                     _ => {}
                 }
                 ui.label(RichText::new(format!("Winminal {}", update::VERSION)));
-                ui.add(egui::Label::new(RichText::new(text).color(MUTED)).truncate());
+                ui.add(egui::Label::new(RichText::new(text).color(pal().muted)).truncate());
             });
             ui.add_space(12.0);
             ui.horizontal(|ui| {
@@ -465,7 +516,10 @@ impl App {
                 import = ui.add(secondary("Import from PuTTY or WinSCP…")).clicked();
             });
         });
-        if before.transparency != self.store.settings.transparency {
+        if before.theme != self.store.settings.theme {
+            self.look.set_theme(ctx, self.store.settings.theme);
+        }
+        if before.theme != self.store.settings.theme || before.transparency != self.store.settings.transparency {
             self.look.set_transparent(self.store.settings.transparency > 0);
         }
         if before != self.store.settings && !ctx.input(|i| i.pointer.any_down()) || done || r || import || news {
@@ -502,7 +556,7 @@ impl App {
         let sessions = self.tabs.iter().filter(|t| t.session.shared.lock().unwrap().status == Status::Open).count();
         let r = self.look.modal(ctx, "update", &format!("Winminal {} is available", release.version), |ui| {
             ui.set_width(420.0);
-            ui.label(RichText::new(format!("You have version {}.", update::VERSION)).color(MUTED));
+            ui.label(RichText::new(format!("You have version {}.", update::VERSION)).color(pal().muted));
             if !release.notes.trim().is_empty() {
                 ui.add_space(6.0);
                 egui::ScrollArea::vertical().max_height(220.0).auto_shrink([false, true]).show(ui, |ui| ui.label(release.notes.trim()));
@@ -515,12 +569,12 @@ impl App {
                     ctx.request_repaint_after(Duration::from_millis(200));
                 }
                 State::Failed(_, e) => {
-                    ui.colored_label(DANGER, e.as_str());
+                    ui.colored_label(pal().danger, e.as_str());
                 }
                 _ => {}
             }
             if sessions > 0 {
-                ui.colored_label(BUSY, format!("Winminal will restart; open sessions: {sessions}. They will be closed."));
+                ui.colored_label(pal().busy, format!("Winminal will restart; open sessions: {sessions}. They will be listed again, to be connected by hand."));
             }
             ui.add_space(12.0);
             ui.horizontal(|ui| {
@@ -561,11 +615,11 @@ impl App {
                     ui.checkbox(on, title);
                     let note = if known { "  ·  already here" } else { "" };
                     let address: String = f.saved.address().chars().take(60).collect();
-                    ui.indent("address", |ui| ui.label(RichText::new(format!("{}  ·  {address}{note}", f.from)).color(MUTED).size(12.5)));
+                    ui.indent("address", |ui| ui.label(RichText::new(format!("{}  ·  {address}{note}", f.from)).color(pal().muted).size(12.5)));
                 }
             });
             ui.add_space(6.0);
-            ui.label(RichText::new("Passwords are not imported. Add them with “Edit”.").color(MUTED));
+            ui.label(RichText::new("Passwords are not imported. Add them with “Edit”.").color(pal().muted));
             ui.add_space(12.0);
             ui.horizontal(|ui| {
                 yes = ui.add_enabled(count > 0, primary(&format!("Import {count}"))).clicked();
@@ -597,7 +651,7 @@ impl App {
                     let title = if *changed { "The server key has changed!" } else { "New server" };
                     no |= self.look.modal(ctx, "hostkey", title, |ui| {
                         if *changed {
-                            ui.colored_label(DANGER, "This address used a different key before. The server may have been reinstalled,\nor someone may be intercepting the connection. If unsure, don't connect.");
+                            ui.colored_label(pal().danger, "This address used a different key before. The server may have been reinstalled,\nor someone may be intercepting the connection. If unsure, don't connect.");
                         } else {
                             ui.label("This is your first connection here. Check the key fingerprint if you can.");
                         }
@@ -619,7 +673,7 @@ impl App {
                         let mut next = false;
                         for (i, ((prompt, echo), a)) in prompts.iter().zip(answers.iter_mut()).enumerate() {
                             let label = match prompt.as_str() { "Passphrase" => "Key passphrase", p => p };
-                            ui.label(RichText::new(label).color(MUTED));
+                            ui.label(RichText::new(label).color(pal().muted));
                             let e = ui.add(egui::TextEdit::singleline(a).password(!echo).desired_width(320.0).margin(Margin::symmetric(8, 7)));
                             if next || (ctx.memory(|m| m.focused().is_none()) && !e.lost_focus()) {
                                 e.request_focus();
@@ -673,15 +727,21 @@ impl App {
         let mut clear_error = false;
         if let Some(e) = &self.error {
             ui.horizontal(|ui| {
-                ui.colored_label(DANGER, e);
+                ui.colored_label(pal().danger, e);
                 clear_error = ui.small_button("Hide").clicked();
             });
         }
         if let Some(t) = self.active_tab() {
             let mut s = t.session.shared.lock().unwrap();
+            if s.status == Status::Idle {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(if t.shell.is_some() { "Not running" } else { "Not connected" }).color(pal().muted));
+                    reconnect = ui.button(if t.shell.is_some() { "Start" } else { "Connect" }).clicked();
+                });
+            }
             if let Status::Closed(why) = &s.status {
                 ui.horizontal(|ui| {
-                    ui.colored_label(DANGER, why);
+                    ui.colored_label(pal().danger, why);
                     reconnect = ui.button(if t.shell.is_some() { "Start again" } else { "Reconnect" }).clicked();
                 });
             }
@@ -706,7 +766,7 @@ impl App {
             let mut hide = false;
             if let Some((text, bad)) = &s.notice {
                 ui.horizontal(|ui| {
-                    ui.colored_label(if *bad { DANGER } else { MUTED }, text);
+                    ui.colored_label(if *bad { pal().danger } else { pal().muted }, text);
                     hide = ui.small_button("Hide").clicked();
                 });
             }
@@ -732,7 +792,7 @@ impl App {
     fn has_status(&self) -> bool {
         self.error.is_some() || self.active_tab().is_some_and(|t| {
             let s = t.session.shared.lock().unwrap();
-            matches!(s.status, Status::Closed(_)) || s.notice.is_some() || s.transfers.iter().any(|t| t.1.active())
+            matches!(s.status, Status::Closed(_) | Status::Idle) || s.notice.is_some() || s.transfers.iter().any(|t| t.1.active())
         })
     }
 }
@@ -778,6 +838,7 @@ impl eframe::App for App {
             look::release_memory();
         }
         self.hidden = hidden;
+        self.remember();
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
@@ -792,7 +853,7 @@ impl eframe::App for App {
                 Load::Known(stats) => Some(&**stats),
                 _ => None,
             };
-            if !matches!(s.load, Load::Unknown) && !matches!(s.status, Status::Closed(_)) {
+            if !matches!(s.load, Load::Unknown) && !matches!(s.status, Status::Closed(_) | Status::Idle) {
                 let f = look::glass().inner_margin(Margin::symmetric(14, 0)).outer_margin(Margin { top: 0, ..Margin::same(gap) });
                 egui::Panel::bottom("load").frame(f).exact_size(32.0).resizable(false).show_separator_line(false).show(ui, |ui| load::bar(ui, stats));
             }

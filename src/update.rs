@@ -119,7 +119,7 @@ impl Updater {
                 let program = download(&release.version, &bytes)?;
                 let exe = std::env::current_exe()?;
                 replace(&exe, &program).map_err(|e| format!("can't replace {}: {e}", exe.display()))?;
-                std::process::Command::new(&exe).spawn()?;
+                std::process::Command::new(&exe).arg(crate::store::RESTARTED).spawn()?;
                 Ok(())
             };
             me.set(match run() {

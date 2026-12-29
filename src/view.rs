@@ -92,7 +92,7 @@ pub fn palette_rgb(theme: usize, i: usize) -> Rgb {
 }
 
 /// WCAG contrast ratio, from 1 (same) to 21 (black on white).
-fn contrast(a: Color32, b: Color32) -> f32 {
+pub fn contrast(a: Color32, b: Color32) -> f32 {
     let lum = |c: Color32| {
         let [r, g, b, _] = egui::Rgba::from(c).to_array();
         0.2126 * r + 0.7152 * g + 0.0722 * b

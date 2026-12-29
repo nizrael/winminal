@@ -22,7 +22,8 @@ installs them only when you ask. The digital signature of every update is checke
 
 ## Features
 
-- Sessions as icons on the left, a translucent interface with blur under dialogs.
+- Sessions as icons on the left, a translucent interface with blur under dialogs. Three themes for the whole window: dark, classic, light.
+- Open sessions are remembered and listed again after an update or a restart, to be connected with one click.
 - The desktop shows through the window, blurred on Windows 11. The strength is adjustable and can be zero.
 - Saved connections, search, quick connect: host and port first, then user and password.
 - Import of connections from PuTTY and WinSCP (without passwords): Settings → Import.
@@ -67,7 +68,7 @@ Firefox installed as a snap doesn't find the X11 key by itself and says
 
 ## Where the data is
 
-`%APPDATA%\Winminal`: `winminal.json` (connections and settings) and `known_hosts`.
+`%APPDATA%\Winminal`: `winminal.json` (connections and settings), `sessions.json` (open sessions, without passwords) and `known_hosts`.
 
 ## Building and testing
 
