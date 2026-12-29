@@ -29,7 +29,7 @@ fn profile(name: &str) -> Profile {
 fn accept() -> Asker {
     Arc::new(|a| match a {
         Ask::HostKey { reply, changed, .. } => drop(reply.send(!changed)),
-        Ask::Secret { .. } => {}
+        Ask::Secret { .. } | Ask::Note(_) => {}
     })
 }
 
@@ -177,6 +177,7 @@ async fn asks_for_user_and_password_after_connecting() {
     let p = Profile { user: "".into(), password: None, ..profile("login") };
     let ask: Asker = Arc::new(|a| match a {
         Ask::HostKey { reply, .. } => drop(reply.send(true)),
+        Ask::Note(_) => {}
         Ask::Secret { prompts, reply, .. } => {
             assert_eq!(prompts.len(), 2);
             let _ = reply.send(vec!["test".into(), "test".into()]);
@@ -199,4 +200,22 @@ async fn reports_server_load_only_while_watched() {
     assert!(first.disks.iter().any(|d| d.mount == "/"), "{:?}", first.disks);
     let second = rx.recv().await.unwrap();
     assert!(second.cpu.len() > 1 && second.uptime > first.uptime && !second.disks.is_empty());
+}
+
+#[tokio::test]
+async fn tells_when_there_is_no_x_server() {
+    // Nothing listens on this port any more.
+    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let ask: Asker = Arc::new(move |a| match a {
+        Ask::HostKey { reply, .. } => drop(reply.send(true)),
+        Ask::Note(text) => drop(tx.send(text)),
+        Ask::Secret { .. } => {}
+    });
+    let c = Connection::open(&Profile { x11_display: Some(port - 6000), ..profile("nox") }, ask).await.unwrap();
+    let (mut out, input) = c.shell(80, 24).await.unwrap();
+    tokio::spawn(async move { while out.wait().await.is_some() {} });
+    input.data_bytes(&b"xdpyinfo\n"[..]).await.unwrap();
+    let note = tokio::time::timeout(Duration::from_secs(10), rx.recv()).await.unwrap().unwrap();
+    assert!(note.contains("no X server"), "{note}");
 }

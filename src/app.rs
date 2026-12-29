@@ -497,6 +497,8 @@ impl App {
         let (mut yes, mut no) = (false, false);
         if let Some(ask) = shared.asks.front() {
             match ask {
+                // Shown as a notice, never queued.
+                Ask::Note(_) => {}
                 Ask::HostKey { algorithm, fingerprint, changed, .. } => {
                     let title = if *changed { "The server key has changed!" } else { "New server" };
                     no |= self.look.modal(ctx, "hostkey", title, |ui| {

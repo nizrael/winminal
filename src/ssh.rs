@@ -33,6 +33,8 @@ pub enum Ask {
     HostKey { algorithm: String, fingerprint: String, changed: bool, reply: oneshot::Sender<bool> },
     /// One answer per prompt; the flag tells whether typing may be visible.
     Secret { title: String, prompts: Vec<(String, bool)>, reply: oneshot::Sender<Vec<String>> },
+    /// Only tells about a problem.
+    Note(String),
 }
 pub type Asker = Arc<dyn Fn(Ask) + Send + Sync>;
 
@@ -86,8 +88,9 @@ impl client::Handler for Handler {
         // Without forwarding requested, dropping `reply` rejects the channel.
         if let Some((display, cookie)) = self.x11 {
             reply.accept().await;
+            let ask = self.ask.clone();
             tokio::spawn(async move {
-                let _ = relay_x11(channel, display, cookie).await;
+                let _ = relay_x11(channel, display, cookie, ask).await;
             });
         }
         Ok(())
@@ -95,7 +98,7 @@ impl client::Handler for Handler {
 }
 
 /// Checks the one-time cookie we gave the server, removes it, then relays.
-async fn relay_x11(channel: Channel<Msg>, display: u16, cookie: [u8; 16]) -> Result<()> {
+async fn relay_x11(channel: Channel<Msg>, display: u16, cookie: [u8; 16], ask: Asker) -> Result<()> {
     let mut remote = channel.into_stream();
     let mut head = [0u8; 12];
     remote.read_exact(&mut head).await?;
@@ -114,7 +117,9 @@ async fn relay_x11(channel: Channel<Msg>, display: u16, cookie: [u8; 16]) -> Res
         return Err("X11 cookie mismatch".into());
     }
     head[6..10].fill(0);
-    let mut local = tokio::net::TcpStream::connect(("127.0.0.1", 6000 + display)).await?;
+    let mut local = tokio::net::TcpStream::connect(("127.0.0.1", 6000 + display)).await.inspect_err(|_| {
+        ask(Ask::Note(format!("The server wants to open a window, but no X server is running on this computer. Start VcXsrv with display number {display}.")));
+    })?;
     local.set_nodelay(true)?;
     local.write_all(&head).await?;
     tokio::io::copy_bidirectional(&mut remote, &mut local).await?;

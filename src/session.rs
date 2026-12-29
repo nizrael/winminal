@@ -140,7 +140,12 @@ impl Task {
     async fn run(self, mut rx: mpsc::UnboundedReceiver<Cmd>) -> Result<()> {
         let (shared, wake) = (self.shared.clone(), self.wake.clone());
         let ask = Arc::new(move |a| {
-            shared.lock().unwrap().asks.push_back(a);
+            let mut s = shared.lock().unwrap();
+            match a {
+                Ask::Note(text) => s.notice = Some((text, true)),
+                a => s.asks.push_back(a),
+            }
+            drop(s);
             wake();
         });
         let conn = tokio::select! {
