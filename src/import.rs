@@ -65,6 +65,7 @@ fn convert(from: &'static str, name: &str, v: &Values) -> Option<Found> {
         cert_file: path("DetachedCertificate"),
         use_agent: flag("TryAgent", true),
         x11: from == PUTTY && flag("X11Forward", false),
+        compress: flag("Compression", false).then_some(true),
     };
     Some(Found { from, saved })
 }
@@ -209,10 +210,10 @@ mod tests {
     #[test]
     fn converts_putty() {
         let v = values(&[("HostName", "root@10.0.0.5"), ("PortNumber", "2222"), ("Protocol", "ssh"), ("UserName", "ignored"),
-            ("PublicKeyFile", r"C:\keys\100%25.ppk"), ("X11Forward", "1"), ("TryAgent", "0")]);
+            ("PublicKeyFile", r"C:\keys\100%25.ppk"), ("X11Forward", "1"), ("TryAgent", "0"), ("Compression", "1")]);
         let s = convert(PUTTY, "My%20server", &v).unwrap().saved;
         assert_eq!((s.name.as_str(), s.host.as_str(), s.port, s.user.as_str()), ("My server", "10.0.0.5", 2222, "root"));
-        assert_eq!((s.key_file.as_str(), s.x11, s.use_agent), (r"C:\keys\100%25.ppk", true, false));
+        assert_eq!((s.key_file.as_str(), s.x11, s.use_agent, s.compress), (r"C:\keys\100%25.ppk", true, false, Some(true)));
         assert!(convert(PUTTY, "Default%20Settings", &v).is_none());
         assert!(convert(PUTTY, "x", &values(&[("HostName", "com1"), ("Protocol", "serial")])).is_none());
         assert!(convert(PUTTY, "x", &values(&[("Protocol", "ssh")])).is_none());

@@ -15,6 +15,8 @@ pub struct Saved {
     pub cert_file: String,
     pub use_agent: bool,
     pub x11: bool,
+    /// Not chosen: only with `x11`, whose windows come as plain pictures.
+    pub compress: Option<bool>,
 }
 
 impl Default for Saved {
@@ -29,6 +31,7 @@ impl Default for Saved {
             cert_file: String::new(),
             use_agent: true,
             x11: false,
+            compress: None,
         }
     }
 }
@@ -36,6 +39,10 @@ impl Default for Saved {
 impl Saved {
     pub fn title(&self) -> &str {
         if self.name.is_empty() { &self.host } else { &self.name }
+    }
+
+    pub fn compressed(&self) -> bool {
+        self.compress.unwrap_or(self.x11)
     }
 
     pub fn same_target(&self, o: &Self) -> bool {

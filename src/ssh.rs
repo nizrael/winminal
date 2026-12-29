@@ -1,7 +1,7 @@
 //! SSH connection: host key check, authentication, the shell channel and X11.
 use russh::client::{self, AuthResult, KeyboardInteractiveAuthResponse as Kbd, Msg};
 use russh::keys::{self, HashAlg, PrivateKeyWithHashAlg, PublicKeyOrCertificate};
-use russh::{Channel, ChannelMsg, ChannelReadHalf, ChannelWriteHalf};
+use russh::{compression, Channel, ChannelMsg, ChannelReadHalf, ChannelWriteHalf};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -24,6 +24,8 @@ pub struct Profile {
     pub use_agent: bool,
     /// Where windows of the server are shown, when X11 forwarding is on.
     pub x11: Option<Screen>,
+    /// Asks the server to compress the traffic.
+    pub compress: bool,
     pub known_hosts: PathBuf,
 }
 
@@ -160,6 +162,9 @@ impl Connection {
     pub async fn open(p: &Profile, ask: Asker) -> Result<Self> {
         let mut config = client::Config::default();
         config.keepalive_interval = Some(Duration::from_secs(30));
+        // The server may not support it, so going without stays possible.
+        let (none, zlib) = (compression::NONE, compression::ZLIB_LEGACY);
+        config.preferred.compression = if p.compress { vec![zlib, compression::ZLIB, none] } else { vec![none, zlib] }.into();
         let x11 = p.x11.map(|d| {
             let mut cookie = [0u8; 16];
             use keys::ssh_key::rand_core::Rng;

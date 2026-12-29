@@ -22,6 +22,7 @@ fn profile(name: &str) -> Profile {
         cert_file: None,
         use_agent: false,
         x11: None,
+        compress: false,
         known_hosts: temp(name).join("known_hosts"),
     }
 }
@@ -110,6 +111,28 @@ async fn folder_round_trip() {
     assert_eq!(ls, "old\n0\n");
     upload(&s, &file, &remote, &p).await.unwrap();
     assert_eq!(c.exec(&format!("stat -c '%a %s' {remote}/big.bin")).await.unwrap(), "750 20000000\n");
+}
+
+/// Counts what really goes over the network.
+#[tokio::test]
+async fn compression_shrinks_traffic() {
+    let mut sizes = vec![];
+    for compress in [false, true] {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = l.local_addr().unwrap().port();
+        let relay = tokio::spawn(async move {
+            let mut a = l.accept().await.unwrap().0;
+            let mut b = tokio::net::TcpStream::connect("127.0.0.1:2222").await.unwrap();
+            tokio::io::copy_bidirectional(&mut a, &mut b).await.map(|n| n.1).unwrap_or(0)
+        });
+        let c = Connection::open(&Profile { port, compress, ..profile("zip") }, accept()).await.unwrap();
+        let out = c.exec("yes 0123456789 | head -c 20000000").await.unwrap();
+        assert!(out.len() == 20_000_000 && out.starts_with("0123456789\n0123"));
+        c.handle.disconnect(russh::Disconnect::ByApplication, "", "").await.unwrap();
+        drop(c);
+        sizes.push(relay.await.unwrap());
+    }
+    assert!(sizes[0] > 20_000_000 && sizes[1] < 1_000_000, "{sizes:?}");
 }
 
 #[tokio::test]

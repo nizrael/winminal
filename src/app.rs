@@ -89,6 +89,7 @@ impl App {
             cert_file: path(&c.cert_file),
             use_agent: c.use_agent,
             x11: c.x11.then_some(if set.x11_own { Screen::Own(set.x11_display) } else { Screen::BuiltIn }),
+            compress: c.compressed(),
             known_hosts: store::dir().join("known_hosts"),
         };
         let ctx = ctx.clone();
@@ -258,6 +259,10 @@ impl App {
             }
             ui.checkbox(&mut e.value.use_agent, "Use SSH agent (OpenSSH, Pageant)");
             ui.checkbox(&mut e.value.x11, "Show windows of Linux programs here (X11)");
+            let mut compress = e.value.compressed();
+            if ui.checkbox(&mut compress, "Compress traffic").on_hover_text("Much faster windows of Linux programs, and everything over Wi-Fi or the internet.\nCopying big files over a fast wired network is quicker without it.").changed() {
+                e.value.compress = Some(compress);
+            }
             ui.add_space(12.0);
             let ok = !e.value.host.trim().is_empty() && e.port.trim().parse::<u16>().is_ok_and(|p| p > 0);
             ui.horizontal(|ui| {
