@@ -179,9 +179,7 @@ pub fn show(ui: &mut egui::Ui, s: &Session, st: &mut ViewState, set: &Settings, 
     }
     mouse(ui, s, st, set, &resp, origin, cell, (cols, rows));
     menu(s, st, &resp);
-    // Black text on a light background needs that background.
-    let through = if THEMES[theme].name == "Light" { 0.0 } else { 0.6 * set.transparency as f32 / 100.0 };
-    paint(ui, &s.term.lock(), theme, THEMES[theme].opacity - through, &font, rect, origin, cell, focused);
+    paint(ui, &s.term.lock(), theme, THEMES[theme].opacity * (1.0 - set.transparency as f32 / 100.0), &font, rect, origin, cell, focused);
 }
 
 #[allow(clippy::too_many_arguments)]

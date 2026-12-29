@@ -29,7 +29,8 @@ Every step ends with tests and its own commit.
 - [x] No blinking of the taskbar button after moving to another screen
 - [x] Themes for the whole window, not only the terminal
 - [x] Open sessions are remembered
-- [ ] On Windows: the new icon, sessions after a restart of Windows
+- [x] On Windows: the new icon
+- [ ] On Windows: sessions after a restart of Windows
 - [ ] Fix what is found
 
 ## Local sessions

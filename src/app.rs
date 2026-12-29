@@ -72,7 +72,7 @@ impl App {
             Err(e) => (Store::default(), Some(format!("Can't read the settings file, so changes won't be saved: {e}"))),
         };
         store.settings.theme = store.settings.theme.min(view::THEMES.len() - 1);
-        store.settings.transparency = store.settings.transparency.min(store::MAX_TRANSPARENCY);
+        store.settings.transparency = store.settings.transparency.min(100);
         let look = Look::new(cc, store.settings.theme);
         look.set_transparent(store.settings.transparency > 0);
         let ctx = cc.egui_ctx.clone();
@@ -461,7 +461,7 @@ impl App {
                 });
                 ui.end_row();
                 ui.label("Transparency");
-                ui.add(egui::Slider::new(&mut s.transparency, 0..=store::MAX_TRANSPARENCY).suffix("%"));
+                ui.add(egui::Slider::new(&mut s.transparency, 0..=100).suffix("%"));
                 ui.end_row();
                 ui.label("Font size");
                 ui.add(egui::DragValue::new(&mut s.font_size).range(8.0..=32.0).speed(0.1).max_decimals(1));

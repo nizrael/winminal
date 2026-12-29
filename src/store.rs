@@ -85,8 +85,6 @@ pub struct Settings {
     pub check_updates: bool,
 }
 
-pub const MAX_TRANSPARENCY: u8 = 60;
-
 impl Default for Settings {
     fn default() -> Self {
         Self { font_size: 14.0, theme: 0, scrollback: 5000, copy_on_select: true, right_click_paste: true, x11_own: false, x11_display: 0, server_load: true, transparency: 30, check_updates: true }
