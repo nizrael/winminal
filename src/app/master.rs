@@ -383,8 +383,8 @@ impl App {
             egui::Grid::new("master options").num_columns(2).spacing([18.0, 10.0]).show(ui, |ui| {
                 ui.label("Saved passwords");
                 ui.horizontal(|ui| {
-                    ui.label(if open { "unlocked" } else { "locked" });
-                    lock = open && ui.button("Lock now").clicked();
+                    ui.label(if open { "open" } else { "locked, the master password will be asked for" });
+                    lock = open && ui.button("Lock now").on_hover_text("Forgets the master password at once, for example before you leave the computer.\nIt is asked for again when a saved password is needed.").clicked();
                 });
                 ui.end_row();
                 ui.label("Lock without use after");
@@ -395,7 +395,7 @@ impl App {
                 });
                 ui.end_row();
                 ui.label("TPM");
-                ui.label(if tpm { "used" } else if tpm::available() { "not used, see Change" } else { "not found" });
+                ui.label(if tpm { "used" } else if tpm::available() { "not used, see Change" } else { "no TPM 2.0 found" });
                 ui.end_row();
             });
             ui.label(RichText::new("Open sessions go on when the passwords are locked.").color(pal().muted).size(12.0));

@@ -18,12 +18,12 @@ pub struct Sealed {
 mod imp {
     use super::*;
     pub struct Provider;
+    pub fn found() -> bool {
+        false
+    }
     impl Provider {
         pub fn tpm() -> Result<Self> {
             Err("only on Windows".into())
-        }
-        pub fn usable(&self) -> bool {
-            false
         }
         pub fn create(&self, _: &str) -> Result<()> {
             Err("only on Windows".into())
@@ -56,8 +56,17 @@ mod imp {
         s.encode_utf16().chain([0]).collect()
     }
 
-    fn check(r: HRESULT) -> Result<()> {
-        if r >= 0 { Ok(()) } else { Err(std::io::Error::from_raw_os_error(r).into()) }
+    fn check(step: &str, r: HRESULT) -> Result<()> {
+        if r >= 0 { Ok(()) } else { Err(format!("{step}: {} ({r:#010x})", std::io::Error::from_raw_os_error(r)).into()) }
+    }
+
+    /// Asks Windows for the chip itself: the provider of its keys is always
+    /// there and doesn't tell reliably what it can do.
+    pub fn found() -> bool {
+        use windows_sys::Win32::System::TpmBaseServices::*;
+        let mut info = TPM_DEVICE_INFO::default();
+        let r = unsafe { Tbsi_GetDeviceInfo(size_of_val(&info) as u32, (&raw mut info).cast()) };
+        r == 0 && info.tpmVersion == TPM_VERSION_20
     }
 
     impl Provider {
@@ -73,36 +82,32 @@ mod imp {
 
         fn open(name: PCWSTR) -> Result<Self> {
             let mut p = 0;
-            check(unsafe { NCryptOpenStorageProvider(&mut p, name, 0) })?;
+            check("opening the provider", unsafe { NCryptOpenStorageProvider(&mut p, name, 0) })?;
             Ok(Self(Handle(p)))
-        }
-
-        pub fn usable(&self) -> bool {
-            unsafe { NCryptIsAlgSupported(self.0.0, NCRYPT_RSA_ALGORITHM, NCRYPT_SILENT_FLAG) >= 0 }
         }
 
         pub fn create(&self, name: &str) -> Result<()> {
             unsafe {
                 let mut k = 0;
-                check(NCryptCreatePersistedKey(self.0.0, &mut k, NCRYPT_RSA_ALGORITHM, wide(name).as_ptr(), 0, 0))?;
+                check("creating a key", NCryptCreatePersistedKey(self.0.0, &mut k, NCRYPT_RSA_ALGORITHM, wide(name).as_ptr(), 0, 0))?;
                 let k = Handle(k);
                 for (what, value) in [(NCRYPT_LENGTH_PROPERTY, 2048u32), (NCRYPT_KEY_USAGE_PROPERTY, NCRYPT_ALLOW_DECRYPT_FLAG)] {
-                    check(NCryptSetProperty(k.0, what, (&raw const value).cast(), 4, 0))?;
+                    check("setting up the key", NCryptSetProperty(k.0, what, (&raw const value).cast(), 4, 0))?;
                 }
-                check(NCryptFinalizeKey(k.0, NCRYPT_SILENT_FLAG))
+                check("making the key", NCryptFinalizeKey(k.0, 0))
             }
         }
 
         fn key(&self, name: &str) -> Result<Handle> {
             let mut k = 0;
-            check(unsafe { NCryptOpenKey(self.0.0, &mut k, wide(name).as_ptr(), 0, NCRYPT_SILENT_FLAG) })?;
+            check("finding the key", unsafe { NCryptOpenKey(self.0.0, &mut k, wide(name).as_ptr(), 0, 0) })?;
             Ok(Handle(k))
         }
 
         pub fn delete(&self, name: &str) {
             if let Ok(k) = self.key(name) {
                 // Frees the handle as well, unless it fails.
-                if unsafe { NCryptDeleteKey(k.0, NCRYPT_SILENT_FLAG) } >= 0 {
+                if unsafe { NCryptDeleteKey(k.0, 0) } >= 0 {
                     std::mem::forget(k);
                 }
             }
@@ -114,8 +119,8 @@ mod imp {
             let mut out = Zeroizing::new(vec![0; 256]);
             let mut n = 0;
             let f = if encrypt { NCryptEncrypt } else { NCryptDecrypt };
-            let flags = NCRYPT_PAD_OAEP_FLAG | NCRYPT_SILENT_FLAG;
-            check(unsafe { f(k.0, input.as_ptr(), input.len() as u32, (&raw const padding).cast(), out.as_mut_ptr(), out.len() as u32, &mut n, flags) })?;
+            let flags = NCRYPT_PAD_OAEP_FLAG;
+            check(if encrypt { "encrypting" } else { "decrypting" }, unsafe { f(k.0, input.as_ptr(), input.len() as u32, (&raw const padding).cast(), out.as_mut_ptr(), out.len() as u32, &mut n, flags) })?;
             out.truncate(n as usize);
             Ok(out)
         }
@@ -123,10 +128,10 @@ mod imp {
 }
 use imp::Provider;
 
-/// Whether this computer has a TPM we can use. The first call may take a moment.
+/// Whether this computer has a TPM 2.0. The first call may take a moment.
 pub fn available() -> bool {
     static FOUND: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *FOUND.get_or_init(|| Provider::tpm().is_ok_and(|p| p.usable()))
+    *FOUND.get_or_init(imp::found)
 }
 
 /// Makes a key in the TPM and a secret that it protects. Takes seconds.
