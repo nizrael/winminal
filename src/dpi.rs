@@ -5,6 +5,10 @@
 //! by its right half, most of it can be back on the first screen: the scaling
 //! changes again, and the window shakes between the two. So while it is being
 //! dragged the scaling stays as it is, and is changed once on release.
+//!
+//! That happens only after Windows is done with the drag, and never while the
+//! window is minimized: the taskbar keeps track of the screen of each window,
+//! and gets confused by windows that move by themselves meanwhile.
 use std::cell::Cell;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::*;
@@ -17,12 +21,15 @@ struct State {
     /// The scaling that winit knows about.
     dpi: u32,
     dragging: bool,
-    /// The scaling to switch to on release, and the window size at that time.
+    /// The scaling to switch to later, and the window size at that time.
     pending: Option<(u32, i32, i32)>,
     /// Where the window has to go while winit handles a change. By itself winit
     /// computes another place than the one from Windows.
     target: Option<RECT>,
 }
+
+/// Sent to ourselves to switch to the pending scaling.
+const SWITCH: u32 = WM_APP + 0x57;
 
 thread_local!(static STATE: Cell<State> = const {
     Cell::new(State { winit: None, dpi: 96, dragging: false, pending: None, target: None })
@@ -45,21 +52,37 @@ pub fn follow_windows(window: HWND) {
 
 unsafe extern "system" fn procedure(window: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     let winit = STATE.get().winit;
+    #[cfg(feature = "window-log")]
+    log(window, msg, w, l);
     unsafe {
         match msg {
             WM_ENTERSIZEMOVE => update(|s| s.dragging = true),
             WM_EXITSIZEMOVE => {
                 let r = CallWindowProcW(winit, window, msg, w, l);
-                let pending = STATE.get().pending;
-                update(|s| (s.dragging, s.pending) = (false, None));
-                if let Some(p) = pending {
-                    released(window, p);
+                update(|s| s.dragging = false);
+                if STATE.get().pending.is_some() {
+                    PostMessageW(window, SWITCH, 0, 0);
                 }
                 return r;
             }
+            // Restored after its screen has changed.
+            WM_SIZE if w as u32 != SIZE_MINIMIZED && !STATE.get().dragging && STATE.get().pending.is_some() => {
+                PostMessageW(window, SWITCH, 0, 0);
+            }
+            SWITCH => {
+                let s = STATE.get();
+                if let Some(p) = s.pending
+                    && !s.dragging
+                    && IsIconic(window) == 0
+                {
+                    update(|s| s.pending = None);
+                    switch(window, p);
+                }
+                return 0;
+            }
             WM_DPICHANGED => {
                 let dpi = w as u32 & 0xffff;
-                if STATE.get().dragging {
+                if STATE.get().dragging || IsIconic(window) != 0 {
                     let (width, height) = size(&rect_of(window));
                     update(|s| s.pending = Some((dpi, width, height)));
                     return 0;
@@ -92,7 +115,7 @@ unsafe fn change(window: HWND, dpi: u32, rect: RECT, place: bool) -> LRESULT {
     r
 }
 
-unsafe fn released(window: HWND, (dpi, width, height): (u32, i32, i32)) {
+unsafe fn switch(window: HWND, (dpi, width, height): (u32, i32, i32)) {
     let old = STATE.get().dpi;
     if dpi == old {
         return;
@@ -113,6 +136,43 @@ unsafe fn released(window: HWND, (dpi, width, height): (u32, i32, i32)) {
         }
     }
     unsafe { change(window, dpi, rect, true) };
+}
+
+/// For finding out what Windows does with the window; not in releases.
+#[cfg(feature = "window-log")]
+fn log(window: HWND, msg: u32, w: WPARAM, l: LPARAM) {
+    use std::io::Write;
+    let name = match msg {
+        WM_ENTERSIZEMOVE => "enter-move",
+        WM_EXITSIZEMOVE => "exit-move",
+        WM_DPICHANGED => "dpi-changed",
+        WM_WINDOWPOSCHANGED => "pos-changed",
+        WM_SIZE => "size",
+        WM_SYSCOMMAND => "command",
+        WM_ACTIVATE => "activate",
+        SWITCH => "switch",
+        _ => return,
+    };
+    let show = |r: &RECT| format!("{},{} {}x{}", r.left, r.top, r.right - r.left, r.bottom - r.top);
+    unsafe {
+        let mut place = WINDOWPLACEMENT { length: size_of::<WINDOWPLACEMENT>() as u32, ..std::mem::zeroed() };
+        GetWindowPlacement(window, &mut place);
+        let screen = |flag| MonitorFromWindow(window, flag) as usize;
+        let detail = match msg {
+            WM_DPICHANGED => format!("to {} at {}", w & 0xffff, show(&*(l as *const RECT))),
+            WM_WINDOWPOSCHANGED => format!("flags {:#x}", (*(l as *const WINDOWPOS)).flags),
+            _ => format!("{w:#x}"),
+        };
+        let s = STATE.get();
+        let line = format!(
+            "{:?} {name} {detail} | rect {} normal {} iconic {} dpi {} ours {} pending {:?} screen {:x} {:x}\n",
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() % 10_000_000,
+            show(&rect_of(window)), show(&place.rcNormalPosition), IsIconic(window), GetDpiForWindow(window), s.dpi, s.pending,
+            screen(MONITOR_DEFAULTTONULL), screen(MONITOR_DEFAULTTONEAREST),
+        );
+        let file = std::fs::OpenOptions::new().create(true).append(true).open(crate::store::dir().join("window.log"));
+        let _ = file.and_then(|mut f| f.write_all(line.as_bytes()));
+    }
 }
 
 fn rect_of(window: HWND) -> RECT {
