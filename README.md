@@ -38,7 +38,7 @@ installs them only when you ask. The digital signature of every update is checke
   (also between two servers) or by dragging to the other panel. Files can be dragged in from Explorer.
 - A viewer for files up to 100 MB (logs, other encodings, even binary files). It needs little more memory than the file itself.
 - A text editor with colors for common formats, search and replace. Line ends, owner and rights of a file stay as they are,
-  and it warns if someone else has changed the file meanwhile. For UTF-8 files up to 1 MB.
+  and it warns if someone else has changed the file meanwhile. For UTF-8 files up to 20 MB, and as light as the viewer.
 - Where your rights on the server aren't enough you are asked for your `sudo` password, and only that step is done as root.
   The password isn't kept; the rights are given up after 15 minutes without use, or with a click on "root".
 
@@ -107,7 +107,7 @@ In the file manager:
 | Find a name | type its first letters |
 | Drag to move, not copy | hold `Shift` |
 
-In the editor: `Ctrl+S` or `F2` saves, `Ctrl+F` finds, `Esc` or `F10` closes. The viewer (`F3`) changes nothing: the arrows,
+In the editor: `Ctrl+S` or `F2` saves, `Ctrl+F` finds, `Ctrl+Z` and `Ctrl+Y` undo and redo, `Tab` and `Shift+Tab` move the selected lines, `Esc` or `F10` closes. The viewer (`F3`) changes nothing: the arrows,
 `PgUp`, `PgDn`, `Home` and `End` scroll, `F4` goes on to editing, `F3` or `Esc` closes.
 
 In a local session files are pasted as their paths.
@@ -147,8 +147,9 @@ scripts/test.sh --screen /tmp/shots # also takes screenshots of the window
 | `src/files.rs` | files and folders of this computer and of servers: listing, copying, deleting |
 | `src/server.rs` | access to files over SFTP, as oneself and through `sudo` |
 | `src/panels.rs` | the file manager |
-| `src/editor.rs`, `src/syntax.rs` | the text editor and its colors |
-| `src/viewer.rs`, `src/page.rs`, `src/text.rs`, `src/search.rs` | the viewer for large files |
+| `src/viewer.rs`, `src/editor.rs` | the viewer and the text editor |
+| `src/page.rs`, `src/text.rs`, `src/syntax.rs` | what both show: only the visible rows, and their colors |
+| `src/edit.rs`, `src/find.rs`, `src/search.rs` | changing and undoing, search and replace |
 | `src/clip.rs` | clipboard, files for Explorer |
 | `src/session.rs` | background work of one session |
 | `src/local.rs` | PowerShell and other shells of this computer |

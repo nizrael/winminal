@@ -8,7 +8,7 @@ use unicode_width::UnicodeWidthChar;
 const LONG: usize = 8192;
 const TAB: usize = 4;
 
-#[derive(Default)]
+#[derive(Default, PartialEq)]
 pub struct Text {
     s: String,
     /// Where each row begins.
@@ -45,23 +45,64 @@ fn is_word(c: char) -> bool {
 
 impl Text {
     pub fn new(s: String) -> Self {
-        let (mut rows, mut split, mut from) = (vec![0], vec![], 0);
-        for end in memchr::memchr_iter(b'\n', s.as_bytes()).chain([s.len()]) {
-            while end - from > LONG {
+        let mut t = Self { rows: vec![0], split: vec![], s };
+        let (rows, split) = t.cut(0, t.s.len(), 1);
+        t.rows.extend(rows);
+        t.rows.shrink_to_fit();
+        t.split = split;
+        t
+    }
+
+    /// Where rows begin behind `from`, and which of them only go on with a line.
+    /// The first of them gets the number `n`.
+    fn cut(&self, mut from: usize, to: usize, n: usize) -> (Vec<u32>, Vec<u32>) {
+        let (mut rows, mut split, base) = (vec![], vec![], from);
+        for end in memchr::memchr_iter(b'\n', &self.s.as_bytes()[from..to]).map(|i| Some(base + i)).chain([None]) {
+            let stop = end.unwrap_or(to);
+            while stop - from > LONG {
                 from += LONG;
-                while !s.is_char_boundary(from) {
+                while !self.s.is_char_boundary(from) {
                     from -= 1;
                 }
-                split.push(rows.len() as u32);
+                split.push((n + rows.len()) as u32);
                 rows.push(from as u32);
             }
-            if end < s.len() {
-                from = end + 1;
+            if end.is_some() {
+                from = stop + 1;
                 rows.push(from as u32);
             }
         }
-        rows.shrink_to_fit();
-        Self { s, rows, split }
+        (rows, split)
+    }
+
+    /// Replaces a part. Returns the first row concerned, and how many rows there
+    /// were in its place before and are now.
+    pub fn replace(&mut self, r: Range<usize>, new: &str) -> (usize, usize, usize) {
+        let mut first = self.row_of(r.start);
+        while !self.line(first).1 {
+            first -= 1;
+        }
+        let mut next = self.row_of(r.end) + 1;
+        while next < self.rows.len() && !self.line(next).1 {
+            next += 1;
+        }
+        let grow = new.len() as i64 - r.len() as i64;
+        let moved = |v: u32, by: i64| (v as i64 + by) as u32;
+        let more = next < self.rows.len();
+        let end = self.rows.get(next).map_or(self.s.len(), |e| *e as usize);
+        self.s.replace_range(r, new);
+        let end = (end as i64 + grow) as usize;
+        let start = self.rows[first] as usize;
+        // The line end belongs to the last row, not to a new one.
+        let (rows, split) = self.cut(start, end - usize::from(more), first + 1);
+        let now = rows.len() + 1;
+        self.rows[next..].iter_mut().for_each(|v| *v = moved(*v, grow));
+        self.rows.splice(first + 1..next, rows);
+        let (a, b) = (self.split.partition_point(|s| (*s as usize) <= first), self.split.partition_point(|s| (*s as usize) < next));
+        let shift = now as i64 - (next - first) as i64;
+        self.split[b..].iter_mut().for_each(|v| *v = moved(*v, shift));
+        self.split.splice(a..b, split);
+        (first, next - first, now)
     }
 
     pub fn as_str(&self) -> &str {

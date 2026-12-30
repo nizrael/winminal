@@ -97,6 +97,10 @@ pub fn palette_rgb(theme: usize, i: usize) -> Rgb {
     Rgb { r: c.r(), g: c.g(), b: c.b() }
 }
 
+pub fn cursor(theme: usize) -> Color32 {
+    rgb(THEMES[theme].cursor)
+}
+
 /// Behind selected text.
 pub fn selection(theme: usize) -> Color32 {
     rgb(THEMES[theme].select)

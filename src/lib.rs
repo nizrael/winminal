@@ -2,8 +2,10 @@ pub mod app;
 pub mod clip;
 #[cfg(windows)]
 pub mod dpi;
+pub mod edit;
 pub mod editor;
 pub mod files;
+pub mod find;
 pub mod forward;
 pub mod import;
 pub mod load;

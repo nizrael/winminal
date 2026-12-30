@@ -82,12 +82,12 @@ impl Language {
     }
 }
 
-/// Splits the text into pieces: where each one ends, and what it is.
-pub fn highlight(text: &str, l: &Language) -> Vec<(usize, Kind)> {
+#[cfg(test)]
+fn highlight(text: &str, l: &Language) -> Vec<(usize, Kind)> {
     pieces(text, l, State::Normal).0
 }
 
-/// The same for a part of a text, usually one line.
+/// Splits a line into pieces: where each one ends, and what it is.
 pub fn pieces(text: &str, l: &Language, state: State) -> (Vec<(usize, Kind)>, State) {
     let b = text.as_bytes();
     let mut out: Vec<(usize, Kind)> = vec![];

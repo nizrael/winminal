@@ -1,15 +1,14 @@
 //! Shows a file without changing it, also a large one or one that isn't text.
 use crate::files::Disk;
+use crate::find::Find;
 use crate::look::pal;
 use crate::page::{Page, Style};
-use crate::search::Search;
 use crate::session::Wake;
 use crate::syntax;
 use crate::text::{self, Text};
-use eframe::egui::{self, Key, Margin, Modifiers, RichText};
+use eframe::egui::{self, Key, Modifiers, RichText};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 use tokio::io::AsyncReadExt;
 
 const LIMIT: u64 = 100 << 20;
@@ -37,16 +36,6 @@ pub struct Viewer {
     problem: Option<String>,
     find: Option<Find>,
     wrap: bool,
-}
-
-#[derive(Default)]
-struct Find {
-    what: String,
-    case: bool,
-    focus: bool,
-    search: Search,
-    /// Go to the first place behind this one as soon as it is known.
-    seek: Option<usize>,
 }
 
 impl Drop for Viewer {
@@ -145,7 +134,12 @@ impl Viewer {
         if let Some(p) = &self.problem {
             ui.colored_label(pal().danger, p);
         }
-        self.find_bar(ui, keys);
+        if let (Some(find), Some(file)) = (&mut self.find, &mut self.file)
+            && find.show(ui, &mut file.page, keys)
+        {
+            self.find = None;
+            file.page.focus = true;
+        }
         ui.add_space(2.0);
         let id = egui::Id::unique(("viewer", Arc::as_ptr(&self.result) as usize));
         if let Some(f) = &mut self.file {
@@ -163,7 +157,7 @@ impl Viewer {
             if edit && !f.exact {
                 self.problem = Some(format!("The editor is only for UTF-8 text; this file is {}", if f.encoding == "not a text file" { "not text" } else { f.encoding }));
             } else if edit && f.page.text.as_str().len() as u64 > crate::editor::LIMIT {
-                self.problem = Some("The file is too large for the editor, up to 1 MB is possible".into());
+                self.problem = Some("The file is too large for the editor, up to 20 MB is possible".into());
             } else if edit {
                 let row = if f.page.sees(f.page.cursor) { f.page.text.row_of(f.page.cursor) } else { f.page.top() };
                 return Some(Done::Edit(f.page.text.line(row).0));
@@ -174,78 +168,5 @@ impl Viewer {
             ui.label(RichText::new(text).color(pal().muted));
         }
         leave.then_some(Done::Close)
-    }
-
-    fn find_bar(&mut self, ui: &mut egui::Ui, keys: bool) {
-        let (Some(f), Some(file)) = (&mut self.find, &mut self.file) else { return };
-        let page = &mut file.page;
-        let (mut step, mut close, mut anew) = (0i32, false, false);
-        ui.horizontal(|ui| {
-            let what = ui.add(egui::TextEdit::singleline(&mut f.what).hint_text("Find").desired_width(200.0).margin(Margin::symmetric(8, 5)));
-            if std::mem::take(&mut f.focus) {
-                what.request_focus();
-            }
-            if what.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
-                step = if ui.input(|i| i.modifiers.shift) { -1 } else { 1 };
-                what.request_focus();
-            }
-            anew |= what.changed();
-            if ui.button("Previous").on_hover_text("Shift+Enter").clicked() {
-                step = -1;
-            }
-            if ui.button("Next").on_hover_text("Enter, F3").clicked() || keys && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::F3)) {
-                step = 1;
-            }
-            anew |= ui.checkbox(&mut f.case, "Aa").on_hover_text("Upper and lower case matter").changed();
-            close = ui.button("×").clicked();
-            if anew {
-                f.search = Search::new(&f.what, f.case);
-                // Stay at the current place while it still fits.
-                f.seek = Some(page.selection().start);
-            }
-            if !f.search.done {
-                f.search.run(page.text.as_str(), Duration::from_millis(8));
-                ui.ctx().request_repaint();
-            }
-            let s = &f.search;
-            if !f.what.is_empty() {
-                let i = s.from(page.selection().start);
-                let n = format!("{}{}", s.hits.len(), if s.too_many() { "+" } else { "" });
-                let text = match i {
-                    _ if !s.done => format!("searching… {n}"),
-                    _ if s.hits.is_empty() => "nothing found".into(),
-                    i if i < s.hits.len() && s.hit(i) == page.selection() => format!("{} of {n}", i + 1),
-                    _ => format!("{n} found"),
-                };
-                ui.label(RichText::new(text).color(pal().muted));
-            }
-        });
-        let s = &f.search;
-        let (n, now) = (s.hits.len(), page.selection());
-        let mut to = None;
-        if let Some(at) = f.seek {
-            let i = s.from(at);
-            if i < n || s.done {
-                f.seek = None;
-                to = (n > 0).then(|| if i < n { i } else { 0 });
-            }
-        }
-        if step != 0 && n > 0 {
-            f.seek = None;
-            let i = s.from(now.start + usize::from(step > 0 && !now.is_empty()));
-            to = Some(match step {
-                1 if i < n => i,
-                1 => 0,
-                _ if i > 0 => i - 1,
-                _ => n - 1,
-            });
-        }
-        if let Some(i) = to {
-            page.select(s.hit(i));
-        }
-        if close {
-            self.find = None;
-            page.focus = true;
-        }
     }
 }

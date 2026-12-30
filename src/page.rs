@@ -1,5 +1,6 @@
 //! Shows a text of any size: scrolling, selecting, colors. Only the rows on the
 //! screen are drawn.
+use crate::edit::Edit;
 use crate::look::pal;
 use crate::search::Search;
 use crate::syntax::{self, Kind, Language, State};
@@ -15,11 +16,15 @@ const BAR: f32 = 12.0;
 
 pub struct Page {
     pub text: Text,
-    language: Language,
+    /// Counts changes; the same number always means the same text.
+    pub rev: u64,
+    /// Only for editing.
+    pub edit: Option<Edit>,
+    pub language: Language,
     /// What is open at the beginning of each row; empty when that never matters.
-    states: Vec<State>,
+    pub states: Vec<State>,
     /// The row at the top, and which of its parts when lines are wrapped.
-    top: (usize, usize),
+    pub top: (usize, usize),
     /// How much of that one is out of view, in points.
     shift: f32,
     /// Scrolled to the right by this much.
@@ -29,13 +34,13 @@ pub struct Page {
     width: Option<usize>,
     pub wrap: bool,
     pub cursor: usize,
-    anchor: usize,
+    pub anchor: usize,
     /// Column to keep when moving up and down.
     goal: Option<usize>,
     /// Bring this into view.
     show: Option<usize>,
     /// What was drawn last: top, row, part of the text.
-    drawn: Vec<(f32, usize, Range<usize>)>,
+    pub drawn: Vec<(f32, usize, Range<usize>)>,
     cell: Vec2,
     pub focus: bool,
 }
@@ -56,7 +61,7 @@ impl Page {
             }
         }
         Self {
-            text, language, states, top: (0, 0), shift: 0.0, x: 0.0, widest: 0, width: None, wrap: false, cursor: 0, anchor: 0, goal: None, show: None,
+            text, rev: 0, edit: None, language, states, top: (0, 0), shift: 0.0, x: 0.0, widest: 0, width: None, wrap: false, cursor: 0, anchor: 0, goal: None, show: None,
             drawn: vec![], cell: vec2(8.0, 16.0), focus: true,
         }
     }
@@ -69,6 +74,13 @@ impl Page {
         (self.anchor, self.cursor, self.show, self.goal) = (r.start, r.end, Some(r.end), None);
     }
 
+    pub fn go_to_line(&mut self, line: usize) {
+        // Rows of long lines count too, so it's never before this one.
+        let row = (line..self.text.rows()).find(|r| self.text.line(*r) == (line, true)).unwrap_or(0);
+        let at = self.text.row(row).start;
+        (self.top, self.anchor, self.cursor) = ((row, 0), at, at);
+    }
+
     /// The first row on the screen.
     pub fn top(&self) -> usize {
         self.top.0
@@ -79,7 +91,7 @@ impl Page {
         self.drawn.iter().any(|d| d.2.start <= at && at <= d.2.end)
     }
 
-    fn parts(&self, row: usize) -> Vec<Range<usize>> {
+    pub fn parts(&self, row: usize) -> Vec<Range<usize>> {
         self.text.wrap(row, self.width)
     }
 
@@ -155,7 +167,17 @@ impl Page {
 
     fn at(&self, pos: Pos2, left: f32) -> usize {
         let Some(d) = self.drawn.iter().rev().find(|d| d.0 <= pos.y).or(self.drawn.first()) else { return self.cursor };
-        self.text.at(d.2.clone(), (pos.x - left) / self.cell.x)
+        self.place(d.2.clone(), (pos.x - left) / self.cell.x)
+    }
+
+    /// The end of a part that goes on below is already the beginning of the next.
+    fn last(&self, part: &Range<usize>) -> usize {
+        let more = self.text.as_str().as_bytes().get(part.end).is_some_and(|b| *b != b'\n' && *b != b'\r');
+        if more && !part.is_empty() { self.text.before(part.end) } else { part.end }
+    }
+
+    fn place(&self, part: Range<usize>, col: f32) -> usize {
+        self.text.at(part.clone(), col).min(self.last(&part))
     }
 
     fn go(&mut self, to: usize, extend: bool) {
@@ -173,7 +195,7 @@ impl Page {
         let to = if (r, p) == (row, part) {
             if by < 0 { 0 } else { self.text.as_str().len() }
         } else {
-            self.text.at(self.parts(r)[p].clone(), col as f32)
+            self.place(self.parts(r)[p].clone(), col as f32)
         };
         self.go(to, extend);
         self.goal = Some(col);
@@ -187,6 +209,9 @@ impl Page {
             Key::ArrowDown => return { self.vertical(1, extend); true },
             Key::PageUp => return { self.vertical(-page, extend); true },
             Key::PageDown => return { self.vertical(page, extend); true },
+            // Leaves the selection at its side.
+            Key::ArrowLeft if !extend && !m.ctrl && !self.selection().is_empty() => self.selection().start,
+            Key::ArrowRight if !extend && !m.ctrl && !self.selection().is_empty() => self.selection().end,
             Key::ArrowLeft if m.ctrl => self.text.word_before(at),
             Key::ArrowRight if m.ctrl => self.text.word_after(at),
             Key::ArrowLeft => self.text.before(at),
@@ -196,7 +221,7 @@ impl Page {
             Key::Home | Key::End => {
                 let (row, part) = self.locate(at);
                 let p = self.parts(row)[part].clone();
-                if key == Key::Home { p.start } else { p.end }
+                if key == Key::Home { p.start } else { self.last(&p) }
             }
             _ => return false,
         };
@@ -221,8 +246,9 @@ impl Page {
         for e in ui.input(|i| i.events.clone()) {
             match e {
                 egui::Event::Copy => self.copy(ui.ctx()),
+                _ if self.edit.is_some() && self.editing(ui, &e, page) => {}
                 egui::Event::Key { key: Key::A, pressed: true, modifiers: m, .. } if m.ctrl && !m.shift && !m.alt => self.select_all(),
-                egui::Event::Key { key, pressed: true, modifiers: m, .. } if !m.alt => {
+                egui::Event::Key { key, pressed: true, modifiers: m, .. } if !m.alt && self.edit.is_none() => {
                     let h = self.cell.y;
                     // Without a cursor on the screen the keys move the text itself.
                     match key {
@@ -243,9 +269,37 @@ impl Page {
         }
     }
 
+    /// What only an editor does with the keys; true when that's all.
+    fn editing(&mut self, ui: &egui::Ui, e: &egui::Event, page: isize) -> bool {
+        match e {
+            egui::Event::Text(t) | egui::Event::Ime(egui::ImeEvent::Commit(t)) => self.insert(t),
+            egui::Event::Paste(t) => self.insert(&t.replace("\r\n", "\n")),
+            egui::Event::Cut => self.cut(ui.ctx()),
+            egui::Event::Key { key, pressed: true, modifiers: m, .. } if !m.alt => match key {
+                Key::Z if m.ctrl && !m.shift => self.undo(),
+                Key::Z | Key::Y if m.ctrl => self.redo(),
+                Key::Enter if !m.ctrl => self.enter(),
+                Key::Tab if !m.ctrl => self.indent(m.shift),
+                Key::Backspace => self.erase(if m.ctrl { self.text.word_before(self.cursor) } else { self.text.before(self.cursor) }),
+                Key::Delete if !m.shift => self.erase(if m.ctrl { self.text.word_after(self.cursor) } else { self.text.after(self.cursor) }),
+                _ => return self.motion(*key, *m, page),
+            },
+            _ => return false,
+        }
+        true
+    }
+
+    fn cut(&mut self, ctx: &egui::Context) {
+        if !self.selection().is_empty() {
+            self.copy(ctx);
+            self.erase(self.cursor);
+        }
+    }
+
     pub fn show(&mut self, ui: &mut egui::Ui, id: egui::Id, area: Rect, style: &Style, keys: bool, found: Option<&Search>) {
         let ctx = ui.ctx().clone();
         let font = FontId::monospace(style.size);
+        let rev = self.rev;
         let probe = ui.painter().layout_no_wrap("M".repeat(64), font.clone(), Color32::WHITE);
         let ppp = ctx.pixels_per_point();
         self.cell = vec2(probe.size().x / 64.0, (probe.size().y * ppp).ceil() / ppp);
@@ -293,7 +347,10 @@ impl Page {
         }
         self.limit(height);
         self.bars(ui, id, area, inside, fits);
-        self.paint(ui, area, inside, style, &font, gutter, found);
+        // After a change the places found are somewhere else.
+        let found = found.filter(|_| rev == self.rev);
+        let active = resp.has_focus() && self.edit.is_some();
+        self.paint(ui, area, inside, style, &font, gutter, found, active);
     }
 
     fn mouse(&mut self, ui: &egui::Ui, resp: &egui::Response, inside: Rect) {
@@ -346,8 +403,15 @@ impl Page {
     fn menu(&mut self, resp: &egui::Response) {
         resp.context_menu(|ui| {
             ui.set_min_width(180.0);
-            if ui.add_enabled(!self.selection().is_empty(), egui::Button::new("Copy").shortcut_text("Ctrl+C")).clicked() {
+            let some = !self.selection().is_empty();
+            if self.edit.is_some() && ui.add_enabled(some, egui::Button::new("Cut").shortcut_text("Ctrl+X")).clicked() {
+                self.cut(ui.ctx());
+            }
+            if ui.add_enabled(some, egui::Button::new("Copy").shortcut_text("Ctrl+C")).clicked() {
                 self.copy(ui.ctx());
+            }
+            if self.edit.is_some() && ui.add(egui::Button::new("Paste").shortcut_text("Ctrl+V")).clicked() && let Some(t) = crate::clip::text() {
+                self.insert(&t.replace("\r\n", "\n"));
             }
             if ui.add(egui::Button::new("Select all").shortcut_text("Ctrl+A")).clicked() {
                 self.select_all();
@@ -380,7 +444,7 @@ impl Page {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn paint(&mut self, ui: &egui::Ui, area: Rect, inside: Rect, style: &Style, font: &FontId, gutter: f32, found: Option<&Search>) {
+    fn paint(&mut self, ui: &egui::Ui, area: Rect, inside: Rect, style: &Style, font: &FontId, gutter: f32, found: Option<&Search>, active: bool) {
         let theme = style.theme;
         let plain = view::palette(theme, usize::MAX);
         let muted = view::palette(theme, 8);
@@ -402,6 +466,7 @@ impl Page {
         let s = self.text.as_str();
         let mut drawn = vec![];
         let mut widest = self.widest;
+        let current = self.edit.as_ref().map(|_| self.text.line(self.text.row_of(self.cursor)).0);
         let mut y = ((inside.top() - self.shift) * ppp).round() / ppp;
         let (mut row, mut skip) = self.top;
         while row < self.text.rows() && y < area.bottom() {
@@ -410,7 +475,7 @@ impl Page {
             let (line, first) = self.text.line(row);
             for (i, part) in self.parts(row).into_iter().enumerate().skip(std::mem::take(&mut skip)) {
                 if i == 0 && first {
-                    numbers.text(pos2(area.left() + gutter - 10.0, y), egui::Align2::RIGHT_TOP, line + 1, font.clone(), muted);
+                    numbers.text(pos2(area.left() + gutter - 10.0, y), egui::Align2::RIGHT_TOP, line + 1, font.clone(), if current == Some(line) { plain } else { muted });
                 }
                 // Where a range of the text is in this row.
                 let across = |r: &Range<usize>| {
@@ -469,6 +534,13 @@ impl Page {
                     }
                 }
                 put(run);
+                if active && part.start <= self.cursor && (self.cursor <= self.last(&part)) {
+                    let x = across(&(self.cursor..self.cursor)).left();
+                    let r = Rect::from_min_size(pos2((x * ppp).round() / ppp - 1.0, y), vec2(2.0, cell.y));
+                    p.with_clip_rect(p.clip_rect().expand2(vec2(2.0, 0.0))).rect_filled(r, 0.0, view::cursor(theme));
+                    // Where the windows of input methods and the emoji panel appear.
+                    ui.ctx().output_mut(|o| o.ime = Some(egui::output::IMEOutput { purpose: egui::IMEPurpose::Normal, rect: area, cursor_rect: r, should_interrupt_composition: false }));
+                }
                 widest = widest.max(cols);
                 drawn.push((y, row, part));
                 y += cell.y;

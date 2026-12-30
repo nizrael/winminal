@@ -340,9 +340,8 @@ impl Panels {
             let rect = ui.available_rect_before_wrap();
             pane(ui, rect, x, true);
             let mut inner = ui.new_child(egui::UiBuilder::new().max_rect(rect.shrink2(vec2(12.0, 8.0))));
-            if e.show(&mut inner, x.look, x.rt, &x.session.wake, x.theme, x.font_size, x.focused) {
-                e.close(ui.ctx());
-                self.editor = None;
+            if e.show(&mut inner, x.look, x.rt, &x.session.wake, &crate::page::Style { theme: x.theme, size: x.font_size }, x.focused) {
+                self.editor.take().unwrap().close();
                 (0..2).for_each(|i| self.load(i, x.session, x.rt, None));
             }
         } else if let Some(v) = &mut self.viewer {
