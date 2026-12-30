@@ -34,7 +34,7 @@ installs them only when you ask. The digital signature of every update is checke
   or `Ctrl+Shift+F`. It begins in the folder of the terminal. Each panel shows this computer or the server.
 - Copying, moving, renaming, deleting, owner and rights, with the usual keys, the right mouse button, the clipboard
   (also between two servers) or by dragging to the other panel. Files can be dragged in from Explorer.
-- A text editor with colors for common formats, search and replace. Line ends, owner and rights of a file stay as they are,
+- A viewer and a text editor with colors for common formats, search and replace. Line ends, owner and rights of a file stay as they are,
   and it warns if someone else has changed the file meanwhile. For UTF-8 files up to 1 MB.
 - Where your rights on the server aren't enough you are asked for your `sudo` password, and only that step is done as root.
   The password isn't kept; the rights are given up after 15 minutes without use, or with a click on "root".
@@ -97,14 +97,15 @@ In the file manager:
 |---|---|
 | Open a folder, edit a file | `Enter` or double click; files of this computer open in their Windows program |
 | Folder above, other panel | `Backspace`, `Tab` |
-| Rename, edit, copy, move, new folder, delete | `F2`, `F4`, `F5`, `F6`, `F7`, `F8` |
+| Rename, view, edit, copy, move, new folder, delete | `F2`, `F3`, `F4`, `F5`, `F6`, `F7`, `F8` |
 | New file, owner and rights, look again | `Shift+F4`, `Ctrl+P`, `Ctrl+R` |
 | Select | `Shift` or `Ctrl` with a click, `Shift` with the arrows, `Insert`, `Ctrl+A` |
 | Clipboard | `Ctrl+C`, `Ctrl+X`, `Ctrl+V`; the path only: `Ctrl+Shift+C` |
 | Find a name | type its first letters |
 | Drag to move, not copy | hold `Shift` |
 
-In the editor: `Ctrl+S` or `F2` saves, `Ctrl+F` finds, `Esc` or `F10` closes.
+In the editor: `Ctrl+S` or `F2` saves, `Ctrl+F` finds, `Esc` or `F10` closes. The viewer (`F3`) changes nothing: the arrows,
+`PgUp`, `PgDn`, `Home` and `End` scroll, `F4` goes on to editing, `F3` or `Esc` closes.
 
 In a local session files are pasted as their paths.
 

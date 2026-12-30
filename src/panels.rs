@@ -81,6 +81,7 @@ enum Act {
     Go(usize, String),
     Up,
     Open,
+    View,
     Edit,
     Rename,
     Copy,
@@ -607,6 +608,7 @@ impl Panels {
             }
         };
         item(single, if dir || server { "Open" } else { "Open with Windows" }, "Enter", Act::Open);
+        item(single && !dir, "View", "F3", Act::View);
         item(single && !dir, "Edit", "F4", Act::Edit);
         item(some && !other.is_empty(), "Copy to the other panel", "F5", Act::Copy);
         item(some && !other.is_empty(), "Move to the other panel", "F6", Act::Move);
@@ -650,7 +652,7 @@ impl Panels {
         let s = &self.sides[self.active];
         let (some, dir) = (!s.chosen().is_empty(), s.entry(s.cursor).is_some_and(|e| e.meta.dir));
         let keys = [
-            ("F2", "Rename", Act::Rename, some && s.marked.len() < 2), ("F4", "Edit", Act::Edit, some && !dir && s.marked.len() < 2), ("F5", "Copy", Act::Copy, some),
+            ("F2", "Rename", Act::Rename, some && s.marked.len() < 2), ("F3", "View", Act::View, some && !dir && s.marked.len() < 2), ("F4", "Edit", Act::Edit, some && !dir && s.marked.len() < 2), ("F5", "Copy", Act::Copy, some),
             ("F6", "Move", Act::Move, some), ("F7", "New folder", Act::NewFolder, true), ("F8", "Delete", Act::Delete, some),
         ];
         let w = (rect.width() - 6.0 * (keys.len() - 1) as f32) / keys.len() as f32;
@@ -777,7 +779,8 @@ impl Panels {
                         Key::Backspace => Some(Act::Up),
                         Key::F2 => Some(Act::Rename),
                         Key::F4 if m.shift => Some(Act::NewFile),
-                        Key::F3 | Key::F4 if !m.alt => Some(Act::Edit),
+                        Key::F3 => Some(Act::View),
+                        Key::F4 if !m.alt => Some(Act::Edit),
                         Key::F5 => Some(Act::Copy),
                         Key::F6 => Some(Act::Move),
                         Key::F7 => Some(Act::NewFolder),
@@ -807,6 +810,7 @@ impl Panels {
     }
 
     fn act(&mut self, ctx: &egui::Context, x: &Surroundings<'_>, a: Act) {
+        let view = a == Act::View;
         let side = self.active;
         let chosen = self.sides[side].chosen();
         let entry = self.sides[side].entry(self.sides[side].cursor).cloned();
@@ -838,8 +842,8 @@ impl Panels {
                 }
                 Some(_) => self.act(ctx, x, Act::Edit),
             },
-            Act::Edit => if let Some(e) = entry.filter(|e| !e.meta.dir) {
-                self.editor = Some(Editor::open(x.rt, x.session.wake.clone(), self.disk(side), join(&path, &e.name)));
+            Act::View | Act::Edit => if let Some(e) = entry.filter(|e| !e.meta.dir) {
+                self.editor = Some(Editor::open(x.rt, x.session.wake.clone(), self.disk(side), join(&path, &e.name), view));
             },
             Act::Terminal => self.open = false,
             Act::LeaveRoot => {
