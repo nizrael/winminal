@@ -9,6 +9,7 @@ pub mod load;
 pub mod local;
 pub mod look;
 pub mod master;
+pub mod server;
 pub mod session;
 pub mod ssh;
 pub mod stats;

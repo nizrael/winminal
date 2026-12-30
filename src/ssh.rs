@@ -48,6 +48,9 @@ pub enum Ask {
     HostKey { algorithm: String, fingerprint: String, changed: bool, reply: oneshot::Sender<bool> },
     /// One answer per prompt; the flag tells whether typing may be visible.
     Secret { title: String, prompts: Vec<(String, bool)>, reply: oneshot::Sender<Vec<String>> },
+    /// The rights of root are needed for `path`. `prompt` is there only when
+    /// something else than the password is asked for; `wrong`: the last one was.
+    Sudo { path: String, prompt: Option<String>, wrong: bool, reply: oneshot::Sender<Zeroizing<String>> },
     /// Only tells about a problem.
     Note(String),
 }

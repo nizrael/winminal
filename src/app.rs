@@ -5,7 +5,7 @@ use crate::load;
 use crate::local::{self, Kind, Shell};
 use crate::look::{self, Card, Clicked, Icon, Look, SessionIcon, pal, primary, secondary};
 use crate::master::Vault;
-use crate::session::{Load, Session, Status, Target};
+use crate::session::{Load, Session, Status, Taken, Target};
 use crate::ssh::{Ask, Profile, Screen};
 use crate::store::{self, Saved, Store};
 use crate::update::{self, State, Updater};
@@ -767,7 +767,7 @@ impl App {
         let Some(tab) = self.tabs.iter().find(|t| Some(t.id) == self.active) else { return };
         let mut shared = tab.session.shared.lock().unwrap();
         let answers = &mut self.answers;
-        let (mut yes, mut no) = (false, false);
+        let (mut yes, mut no, mut skip) = (false, false, false);
         if let Some(ask) = shared.asks.front() {
             match ask {
                 // Shown as a notice, never queued.
@@ -817,9 +817,35 @@ impl App {
                         });
                     });
                 }
+                Ask::Sudo { path, prompt, wrong, .. } => {
+                    answers.resize(1, String::new());
+                    no |= self.look.modal(ctx, "sudo", "Administrator rights needed", |ui| {
+                        ui.set_max_width(380.0);
+                        ui.label(format!("Your rights on {} are not enough for", tab.saved.title()));
+                        ui.label(RichText::new(path).monospace());
+                        ui.add_space(8.0);
+                        ui.label(RichText::new(prompt.as_deref().unwrap_or("Your password for sudo")).color(pal().muted));
+                        let e = ui.add(egui::TextEdit::singleline(&mut answers[0]).password(true).desired_width(360.0).margin(Margin::symmetric(8, 7)));
+                        look::forget_typing(ctx, e.id);
+                        let enter = e.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                        if !enter && ctx.memory(|m| m.focused().is_none()) {
+                            e.request_focus();
+                        }
+                        if *wrong {
+                            ui.colored_label(pal().danger, "sudo didn't accept this password");
+                        }
+                        ui.label(RichText::new("Used for whatever needs it, until 15 minutes pass without that.").color(pal().muted).size(12.0));
+                        ui.add_space(12.0);
+                        ui.horizontal(|ui| {
+                            yes = ui.add(primary("Continue")).clicked() || enter;
+                            no |= ui.add(secondary("Cancel")).clicked();
+                        });
+                    });
+                }
             }
             if yes || no {
                 match shared.asks.pop_front() {
+                    Some(Ask::Sudo { reply, .. }) if yes => drop(reply.send(Zeroizing::new(std::mem::take(&mut answers[0])))),
                     Some(Ask::HostKey { reply, .. }) => drop(reply.send(yes)),
                     // Dropping the reply means "cancelled".
                     Some(Ask::Secret { reply, .. }) if yes => drop(reply.send(std::mem::take(answers))),
@@ -839,11 +865,16 @@ impl App {
                 ui.add_space(12.0);
                 ui.horizontal(|ui| {
                     yes = ui.add(primary("Replace")).clicked();
+                    skip = ui.add(secondary("Skip these")).clicked();
                     no |= ui.add(secondary("Cancel")).clicked();
                 });
             });
-            if yes || no {
-                let _ = shared.replace.pop_front().unwrap().reply.send(yes);
+            if yes || no || skip {
+                let q = shared.replace.pop_front().unwrap();
+                // Dropping the reply means "cancelled".
+                if !no {
+                    let _ = q.reply.send(if yes { Taken::Replace } else { Taken::Skip });
+                }
             }
         }
     }

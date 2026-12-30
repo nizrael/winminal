@@ -4555,6 +4555,7 @@ dependencies = [
  "arboard",
  "argon2",
  "eframe",
+ "futures-util",
  "lzma-rs",
  "raw-window-handle",
  "ring",

@@ -1,6 +1,9 @@
 FROM debian:stable-slim
-RUN apt-get update -q && apt-get install -qy --no-install-recommends openssh-server xauth x11-utils x11-apps procps mc putty-tools && rm -rf /var/lib/apt/lists/*
-RUN useradd -m -s /bin/bash test && echo 'test:test' | chpasswd && mkdir -p /run/sshd && ssh-keygen -A
+RUN apt-get update -q && apt-get install -qy --no-install-recommends openssh-server xauth x11-utils x11-apps procps mc putty-tools sudo sudo-rs && rm -rf /var/lib/apt/lists/*
+RUN useradd -m -s /bin/bash -G sudo test && echo 'test:test' | chpasswd && mkdir -p /run/sshd && ssh-keygen -A
+# Someone whose `sudo` is the one written in Rust, and someone who may not use it.
+RUN for u in rust nobody2; do useradd -m -s /bin/bash $u && echo "$u:test" | chpasswd; done && usermod -aG sudo rust \
+ && mkdir /home/rust/bin && ln -s /usr/bin/sudo-rs /home/rust/bin/sudo && echo 'PATH=$HOME/bin:$PATH' > /home/rust/.bashrc
 RUN printf 'X11Forwarding yes\nX11UseLocalhost yes\nAllowTcpForwarding yes\nMaxStartups 100\nTrustedUserCAKeys /keys/ca.pub\n' > /etc/ssh/sshd_config.d/test.conf
 # Throwaway keys for the login tests, which fetch them from /keys.
 RUN mkdir /keys /home/test/.ssh && cd /keys \

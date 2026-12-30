@@ -1,10 +1,11 @@
 //! Needs the server from tests/server on 127.0.0.1:2222.
 use russh::ChannelMsg;
-use std::sync::{Arc, atomic::Ordering::Relaxed};
+use std::sync::{Arc, atomic::{AtomicUsize, Ordering::Relaxed}};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use winminal::files::*;
 use winminal::forward::{Board, Kind, Rule, State};
+use winminal::server::Server;
 use winminal::ssh::*;
 
 fn temp(name: &str) -> std::path::PathBuf {
@@ -32,7 +33,7 @@ fn profile(name: &str) -> Profile {
 fn accept() -> Asker {
     Arc::new(|a| match a {
         Ask::HostKey { reply, changed, .. } => drop(reply.send(!changed)),
-        Ask::Secret { .. } | Ask::Note(_) => {}
+        Ask::Secret { .. } | Ask::Sudo { .. } | Ask::Note(_) => {}
     })
 }
 
@@ -66,53 +67,175 @@ async fn finds_current_dir_of_nested_shell() {
     panic!("got {:?}", c.current_dir().await);
 }
 
+type Files = (Arc<Connection>, Arc<Server>, Disk);
+
+async fn files(name: &str, user: &str, ask: Asker) -> Files {
+    let c = Arc::new(Connection::open(&Profile { user: user.into(), ..profile(name) }, accept()).await.unwrap());
+    let s = Server::new(ask);
+    s.connect(&c);
+    (c, s.clone(), Disk::Server(s))
+}
+
+fn pairs(list: &[(&str, &str)]) -> Vec<(String, String)> {
+    list.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect()
+}
+
+/// Answers questions about `sudo` with these, one after the other, and counts them.
+fn sudo(answers: &'static [&'static str]) -> (Asker, Arc<AtomicUsize>) {
+    let n = Arc::new(AtomicUsize::new(0));
+    let count = n.clone();
+    (Arc::new(move |a| if let Ask::Sudo { reply, wrong, .. } = a {
+        let i = count.fetch_add(1, Relaxed);
+        assert_eq!(wrong, i > 0);
+        if let Some(p) = answers.get(i) {
+            let _ = reply.send(p.to_string().into());
+        }
+    }), n)
+}
+
 #[tokio::test]
 async fn folder_round_trip() {
-    let c = Connection::open(&profile("files"), accept()).await.unwrap();
-    let s = sftp(&c).await.unwrap();
+    let (c, _, server) = files("files", "test", Arc::new(drop)).await;
     let remote = format!("/tmp/rt-{}", std::process::id());
-    s.create_dir(remote.as_str()).await.unwrap();
+    server.make_dir(&remote).await.unwrap();
+    assert!(server.make_dir(&remote).await.is_err());
     let local = temp("tree").join("папка");
     std::fs::create_dir_all(local.join("sub/empty")).unwrap();
     let big: Vec<u8> = (0..20_000_000u32).map(|i| (i.wrapping_mul(2654435761) >> 24) as u8).collect();
     std::fs::write(local.join("sub/big.bin"), &big).unwrap();
     std::fs::write(local.join("zero"), b"").unwrap();
+    std::fs::File::options().write(true).open(local.join("zero")).unwrap().set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1_000_000_000)).unwrap();
+    for i in 0..300 {
+        std::fs::write(local.join(format!("small{i}")), format!("{i}")).unwrap();
+    }
+    let size = 20_000_000 + (0..300).map(|i| i.to_string().len() as u64).sum::<u64>();
 
-    let p = Progress::default();
-    let src = [local.clone()];
-    assert!(conflicts(&s, &src, &remote).await.unwrap().is_empty());
+    let p = Arc::new(Progress::default());
+    let up = pairs(&[(local.to_str().unwrap(), &format!("{remote}/папка"))]);
+    assert!(taken(&server, &up).await.unwrap().is_empty());
     let t = std::time::Instant::now();
-    upload(&s, &src, &remote, &p).await.unwrap();
+    assert_eq!(copy(&Disk::Here, &up, &server, &p).await.unwrap(), 0);
     println!("upload {:.0} MB/s", 20.0 / t.elapsed().as_secs_f64());
-    assert_eq!(p.done.load(Relaxed), p.total.load(Relaxed));
-    assert_eq!(conflicts(&s, &src, &remote).await.unwrap(), ["папка"]);
+    assert_eq!((p.done.load(Relaxed), p.total.load(Relaxed)), (size, size));
+    assert_eq!(taken(&server, &up).await.unwrap(), ["папка"]);
+    assert_eq!(c.exec(&format!("stat -c %Y {remote}/папка/zero; ls -R {remote} | grep -c part")).await.unwrap(), "1000000000\n0\n");
 
-    let list = walk(&s, &format!("{remote}/папка")).await.unwrap();
-    let mut rels: Vec<_> = list.iter().map(|e| (e.rel.as_str(), e.is_dir)).collect();
-    rels.sort();
-    assert_eq!(
-        rels,
-        [("папка", true), ("папка/sub", true), ("папка/sub/big.bin", false), ("папка/sub/empty", true), ("папка/zero", false)]
-    );
-    // The sizes add up to what is really going to be copied.
-    assert_eq!(list.iter().map(|e| e.size).sum::<u64>(), 20_000_000);
-    let mut got = vec![];
+    // And back, with a link to a folder that is left out and one to a file.
+    c.exec(&format!("cd {remote}/папка && ln -s sub dirlink && ln -s zero filelink && ln -s nowhere broken && mkfifo pipe && echo x > 'a:b'")).await.unwrap();
+    let (_, list) = server.list(&format!("{remote}/папка")).await.unwrap();
+    let find = |n: &str| list.iter().find(|e| e.name == n).unwrap();
+    assert!(find("dirlink").meta.dir && find("dirlink").link.as_deref() == Some("sub"));
+    assert!(find("filelink").meta.file && !find("broken").meta.file);
+    let back = temp("back").join("folder");
     let t = std::time::Instant::now();
-    let sink = |b: &[u8]| { got.extend_from_slice(b); Ok(()) };
-    download(&s, &format!("{remote}/папка/sub/big.bin"), &Progress::default(), sink).await.unwrap();
+    let down = pairs(&[(&format!("{remote}/папка"), back.to_str().unwrap())]);
+    assert_eq!(copy(&server, &down, &Disk::Here, &Arc::default()).await.unwrap(), 3);
     println!("download {:.0} MB/s", 20.0 / t.elapsed().as_secs_f64());
-    assert!(got == big);
+    assert!(std::fs::read(back.join("sub/big.bin")).unwrap() == big);
+    assert!(back.join("sub/empty").is_dir() && back.join("filelink").is_file() && back.join("a_b").is_file());
+    assert_eq!(std::fs::read_to_string(back.join("small299")).unwrap(), "299");
+    // Something was left out, so moving must not delete it.
+    assert!(shift(&server, &down, &Disk::Here, &Arc::default()).await.is_err());
+    assert!(server.exists(&format!("{remote}/папка/dirlink")).await.unwrap());
 
     // Replacing keeps the mode; cancelling leaves neither damage nor leftovers.
-    let file = [local.join("sub/big.bin")];
+    let file = pairs(&[(local.join("sub/big.bin").to_str().unwrap(), &format!("{remote}/big.bin"))]);
     c.exec(&format!("echo old > {remote}/big.bin; chmod 750 {remote}/big.bin")).await.unwrap();
-    let stop = Progress::default();
+    let stop = Arc::new(Progress::default());
+    let (cancel, disk) = (stop.clone(), server.clone());
+    let copying = tokio::spawn(async move { copy(&Disk::Here, &file, &disk, &cancel).await.map_err(|e| e.to_string()) });
+    while stop.done.load(Relaxed) == 0 {
+        tokio::task::yield_now().await;
+    }
     stop.cancel.store(true, Relaxed);
-    assert!(upload(&s, &file, &remote, &stop).await.is_err());
+    assert_eq!(copying.await.unwrap().unwrap_err(), "cancelled");
     let ls = c.exec(&format!("cat {remote}/big.bin; ls {remote} | grep -c part")).await.unwrap();
     assert_eq!(ls, "old\n0\n");
-    upload(&s, &file, &remote, &p).await.unwrap();
+    let file = pairs(&[(local.join("sub/big.bin").to_str().unwrap(), &format!("{remote}/big.bin"))]);
+    copy(&Disk::Here, &file, &server, &p).await.unwrap();
     assert_eq!(c.exec(&format!("stat -c '%a %s' {remote}/big.bin")).await.unwrap(), "750 20000000\n");
+
+    // Deleting follows no links.
+    c.exec(&format!("mkdir {remote}/keep; touch {remote}/keep/me; ln -s {remote}/keep {remote}/папка/out; ln -s {remote}/keep {remote}/top")).await.unwrap();
+    server.remove(&[format!("{remote}/папка"), format!("{remote}/top")], &Arc::default()).await.unwrap();
+    assert_eq!(c.exec(&format!("ls {remote}; ls {remote}/keep")).await.unwrap(), "big.bin\nkeep\nme\n");
+}
+
+#[tokio::test]
+async fn copies_and_moves_inside_the_server() {
+    let (c, s, server) = files("inside", "test", Arc::new(drop)).await;
+    let d = format!("/tmp/in-{}", std::process::id());
+    c.exec(&format!("mkdir -p {d}/a/x {d}/b/x; echo 1 > {d}/a/x/one; echo 2 > {d}/b/x/two; echo q > \"{d}/a/it's; \\$(touch bad)\"")).await.unwrap();
+    let p = Arc::new(Progress::default());
+    // Folders are merged, strange names are only names.
+    copy_there(&s, &[(format!("{d}/a/x"), format!("{d}/b/x")), (format!("{d}/a/it's; $(touch bad)"), format!("{d}/b/it's; $(touch bad)"))], &p).await.unwrap();
+    assert_eq!(c.exec(&format!("cd {d}/b; ls . x")).await.unwrap(), ".:\nit's; $(touch bad)\nx\n\nx:\none\ntwo\n");
+    shift(&server, &[(format!("{d}/a/x"), format!("{d}/moved"))], &server, &p).await.unwrap();
+    assert_eq!(c.exec(&format!("ls {d} {d}/a {d}/moved")).await.unwrap(), format!("{d}:\na\nb\nmoved\n\n{d}/a:\nit's; $(touch bad)\n\n{d}/moved:\none\n"));
+    assert!(server.rename(&format!("{d}/moved"), &format!("{d}/b")).await.is_err());
+    server.rename(&format!("{d}/moved"), &format!("{d}/c")).await.unwrap();
+    assert!(server.exists(&format!("{d}/c/one")).await.unwrap());
+}
+
+/// The same with both kinds of `sudo`.
+#[tokio::test]
+async fn sudo_is_asked_for_only_when_needed() {
+    tokio::join!(with_sudo("test"), with_sudo("rust"));
+}
+
+async fn with_sudo(user: &str) {
+    let (ask, asked) = sudo(&["wrong", "test"]);
+    let (c, s, server) = files(&format!("sudo-{user}"), user, ask).await;
+    let d = format!("/etc/w-{user}-{}", std::process::id());
+    let home = format!("/home/{user}");
+    server.write(&format!("{home}/mine"), b"1").await.unwrap();
+    assert_eq!(asked.load(Relaxed), 0);
+    assert!(!s.has_root());
+    server.make_dir(&d).await.unwrap();
+    assert_eq!(asked.load(Relaxed), 2);
+    assert!(s.has_root());
+    // Changing a file of root keeps the owner and the permissions, and a link stays one.
+    server.write(&format!("{d}/conf"), b"old").await.unwrap();
+    s.command(&d, &format!("chmod 640 {d}/conf; chgrp daemon {d}/conf; ln -s conf {d}/link")).await.unwrap();
+    let big = vec![b'x'; 300_000];
+    server.write(&format!("{d}/link"), &big).await.unwrap();
+    assert!(server.read(&format!("{d}/conf")).await.unwrap() == big);
+    let look = c.exec(&format!("stat -c '%U %G %a %F' {d}/conf {d}/link; stat -c %U {home}/mine")).await.unwrap();
+    assert_eq!(look, format!("root daemon 640 regular file\nroot root 777 symbolic link\n{user}\n"));
+    // A file of root in a folder of one's own doesn't change its owner either.
+    s.command(&d, &format!("cp {d}/conf {home}/theirs; chown root:root {home}/theirs")).await.unwrap();
+    server.write(&format!("{home}/theirs"), b"new").await.unwrap();
+    assert_eq!(c.exec(&format!("stat -c '%U %s' {home}/theirs")).await.unwrap(), "root 3\n");
+    // Copying there and deleting; new files at home still belong to the person.
+    copy_there(&s, &[(format!("{home}/mine"), format!("{d}/mine"))], &Progress::default()).await.unwrap();
+    server.write(&format!("{home}/more"), b"1").await.unwrap();
+    assert_eq!(c.exec(&format!("stat -c %U {home}/more")).await.unwrap(), format!("{user}\n"));
+    server.remove(std::slice::from_ref(&d), &Arc::default()).await.unwrap();
+    assert!(!server.exists(&d).await.unwrap());
+    assert_eq!(asked.load(Relaxed), 2);
+    // Given up: the next time the password is asked for again.
+    s.give_up_root().await;
+    assert!(!s.has_root());
+}
+
+#[tokio::test]
+async fn refused_sudo_changes_nothing() {
+    // One "no" is enough for all files of a copy.
+    let (ask, asked) = sudo(&[]);
+    let (_c, _, server) = files("nosudo", "test", ask).await;
+    let dir = temp("many");
+    let list: Vec<_> = (0..20).map(|i| {
+        let f = dir.join(format!("f{i}"));
+        std::fs::write(&f, "x").unwrap();
+        (f.to_str().unwrap().to_owned(), format!("/etc/f{i}"))
+    }).collect();
+    let e = copy(&Disk::Here, &list, &server, &Arc::default()).await.unwrap_err();
+    assert_eq!((e.to_string().as_str(), asked.load(Relaxed)), ("cancelled", 1));
+    // Someone who isn't allowed to is told so.
+    let (ask, _) = sudo(&["test"]);
+    let (_c, _, server) = files("notallowed", "nobody2", ask).await;
+    let e = server.write("/etc/no", b"").await.unwrap_err().to_string();
+    assert!(e.contains("sudo doesn't work") && e.contains("sudoers"), "{e}");
 }
 
 /// Counts what really goes over the network.
@@ -217,10 +340,9 @@ async fn x11_reaches_local_display_without_cookie() {
 /// Logs in with a key from the test server, without any password.
 async fn key_login(name: &str, secret: Option<&'static str>) {
     let dir = temp(name);
-    let c = Connection::open(&profile(name), accept()).await.unwrap();
-    let s = sftp(&c).await.unwrap();
+    let (_c, _, disk) = files(name, "test", accept()).await;
     for f in [name.to_owned(), format!("{name}-cert.pub")] {
-        if let Ok(b) = s.read(format!("/keys/{f}")).await {
+        if let Ok(b) = disk.read(&format!("/keys/{f}")).await {
             std::fs::write(dir.join(f), b).unwrap();
         }
     }
@@ -251,7 +373,7 @@ async fn asks_for_user_and_password_after_connecting() {
     let p = Profile { user: "".into(), password: None, ..profile("login") };
     let ask: Asker = Arc::new(|a| match a {
         Ask::HostKey { reply, .. } => drop(reply.send(true)),
-        Ask::Note(_) => {}
+        Ask::Note(_) | Ask::Sudo { .. } => {}
         Ask::Secret { prompts, reply, .. } => {
             assert_eq!(prompts.len(), 2);
             let _ = reply.send(vec!["test".into(), "test".into()]);
@@ -284,7 +406,7 @@ async fn tells_when_there_is_no_x_server() {
     let ask: Asker = Arc::new(move |a| match a {
         Ask::HostKey { reply, .. } => drop(reply.send(true)),
         Ask::Note(text) => drop(tx.send(text)),
-        Ask::Secret { .. } => {}
+        Ask::Secret { .. } | Ask::Sudo { .. } => {}
     });
     let c = Connection::open(&Profile { x11: Some(Screen::Own(port - 6000)), ..profile("nox") }, ask).await.unwrap();
     let (mut out, input) = c.shell(80, 24).await.unwrap();

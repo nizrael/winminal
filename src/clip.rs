@@ -1,7 +1,7 @@
 //! System clipboard: text, files from Explorer, and remote files for Explorer.
-use crate::files::{Progress, RemoteEntry};
+use crate::files::{Item, Progress};
+use crate::server::Server;
 use crate::ssh::Result;
-use russh_sftp::client::SftpSession;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -14,8 +14,9 @@ pub fn text() -> Option<String> {
 }
 
 pub struct Offer {
-    pub entries: Vec<RemoteEntry>,
-    pub sftp: Arc<SftpSession>,
+    /// `to` is the path inside what is pasted, `/`-separated.
+    pub entries: Vec<Item>,
+    pub server: Arc<Server>,
     pub progress: Arc<Progress>,
     pub wake: Arc<dyn Fn() + Send + Sync>,
 }
@@ -76,15 +77,15 @@ mod win {
 
     fn publish(o: Offer, rt: Handle) -> virtual_file_transfer::Result<ClipboardSession> {
         let mut list = vec![];
-        for e in o.entries.into_iter().filter(|e| !e.is_dir) {
-            let (rt, sftp, progress, wake) = (rt.clone(), o.sftp.clone(), o.progress.clone(), o.wake.clone());
+        for e in o.entries.into_iter().filter(|e| !e.meta.dir) {
+            let (rt, server, progress, wake) = (rt.clone(), o.server.clone(), o.progress.clone(), o.wake.clone());
             let source = FactorySource::new(move || {
-                let file = rt.block_on(sftp.open(e.path.as_str())).map_err(io::Error::other)?;
-                let busy = progress.begin(&e.path);
+                let file = rt.block_on(server.open(&e.from)).map_err(io::Error::other)?;
+                let busy = progress.begin(&e.from);
                 wake();
-                Ok(SourceReader::streaming(Reader { rt: rt.clone(), file, progress: progress.clone(), left: e.size, busy: Some(busy) }))
+                Ok(SourceReader::streaming(Reader { rt: rt.clone(), file, progress: progress.clone(), left: e.meta.size, busy: Some(busy) }))
             });
-            list.push(VirtualFile::new(&e.rel, Box::new(source))?.with_size(e.size));
+            list.push(VirtualFile::new(&e.to, Box::new(source))?.with_size(e.meta.size));
         }
         copy_to_clipboard(TransferRequest::new(list))
     }
@@ -118,24 +119,49 @@ mod win {
 /// Development on Linux: there are no virtual files, so download them first.
 #[cfg(not(windows))]
 pub async fn offer(o: Offer) -> Result<()> {
-    use std::io::Write;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let dir = std::env::temp_dir().join(format!("winminal-clip-{}", std::process::id()));
+    let mut top = vec![];
     for e in &o.entries {
-        let to = dir.join(&e.rel);
-        if e.is_dir {
+        let to = dir.join(&e.to);
+        if !e.to.contains('/') {
+            top.push(to.clone());
+        }
+        if e.meta.dir {
             std::fs::create_dir_all(to)?;
             continue;
         }
         std::fs::create_dir_all(to.parent().unwrap())?;
-        let mut f = std::fs::File::create(to)?;
-        let _busy = o.progress.begin(&e.path);
+        let _busy = o.progress.begin(&e.from);
         (o.wake)();
-        crate::files::download(&o.sftp, &e.path, &o.progress, |b| Ok(f.write_all(b)?)).await?;
+        let mut data = vec![];
+        o.server.open(&e.from).await?.read_to_end(&mut data).await?;
+        tokio::fs::File::create(to).await?.write_all(&data).await?;
+        o.progress.done.fetch_add(data.len() as u64, std::sync::atomic::Ordering::Relaxed);
     }
-    let top = dir.join(&o.entries[0].rel);
-    std::thread::spawn(move || {
-        use arboard::SetExtLinux;
-        let _ = arboard::Clipboard::new().and_then(|mut c| c.set().wait().file_list(&[top]));
-    });
+    offer_here(&top)
+}
+
+/// Puts files of this computer on the clipboard.
+pub fn offer_here(files: &[PathBuf]) -> Result<()> {
+    #[cfg(windows)]
+    arboard::Clipboard::new()?.set().file_list(files)?;
+    #[cfg(not(windows))]
+    {
+        let files = files.to_vec();
+        std::thread::spawn(move || {
+            use arboard::SetExtLinux;
+            let _ = arboard::Clipboard::new().and_then(|mut c| c.set().wait().file_list(&files));
+        });
+    }
     Ok(())
+}
+
+/// Changes whenever anyone puts something on the clipboard.
+pub fn number() -> u32 {
+    #[cfg(windows)]
+    return unsafe { windows_sys::Win32::System::DataExchange::GetClipboardSequenceNumber() };
+    // Close enough for development: the names of the files.
+    #[cfg(not(windows))]
+    files().iter().flat_map(|f| f.as_os_str().as_encoded_bytes()).fold(1, |h, b| h.wrapping_mul(31).wrapping_add((*b).into()))
 }

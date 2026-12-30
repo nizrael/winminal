@@ -15,6 +15,7 @@ alacritty_terminal = "0.26.0"
 arboard = { version = "3.7.0", default-features = false }
 argon2 = { version = "0.6.0", default-features = false, features = ["alloc", "zeroize"] }
 eframe = { version = "0.38.1", default-features = false, features = ["glow", "default_fonts", "clipboard"] }
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
 lzma-rs = "0.3"
 ring = "0.17"
 russh = { version = "0.67.1", default-features = false, features = ["ring", "flate2", "cipher-aes-cbc", "cipher-aes-ctr", "cipher-aes-gcm", "kex-dh", "kex-ecdh", "key-ecdsa", "key-rsa", "key-encryption", "hash-sha1"] }
@@ -22,7 +23,7 @@ russh-sftp = "4.0.0"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 tar = { version = "0.4", default-features = false }
-tokio = { version = "1.55.1", features = ["rt-multi-thread", "net", "sync", "time", "macros", "io-util", "process"] }
+tokio = { version = "1.55.1", features = ["rt-multi-thread", "net", "sync", "time", "macros", "io-util", "process", "fs"] }
 ureq = { version = "3", default-features = false, features = ["rustls"] }
 zeroize = "1.9.2"
 
@@ -33,7 +34,7 @@ eframe = { version = "0.38.1", default-features = false, features = ["x11"] }
 [target."cfg(windows)".dependencies]
 virtual-file-transfer = "0.1.0"
 raw-window-handle = "0.6"
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Globalization", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_UI_Controls", "Win32_UI_HiDpi", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_Security", "Win32_Security_Cryptography", "Win32_Storage_FileSystem", "Win32_System_Com", "Win32_System_Console", "Win32_System_Environment", "Win32_System_JobObjects", "Win32_System_LibraryLoader", "Win32_System_Pipes", "Win32_System_Recovery", "Win32_System_Registry", "Win32_System_Threading", "Win32_System_TpmBaseServices", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Globalization", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_UI_Controls", "Win32_UI_HiDpi", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_Security", "Win32_Security_Cryptography", "Win32_Storage_FileSystem", "Win32_System_Com", "Win32_System_Console", "Win32_System_DataExchange", "Win32_System_Environment", "Win32_System_JobObjects", "Win32_System_LibraryLoader", "Win32_System_Pipes", "Win32_System_Recovery", "Win32_System_Registry", "Win32_System_Threading", "Win32_System_Time", "Win32_System_TpmBaseServices", "Win32_UI_WindowsAndMessaging"] }
 
 # Quick Windows builds for checking; releases use the full profile.
 [profile.quick]

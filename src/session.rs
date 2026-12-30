@@ -1,8 +1,9 @@
 //! One tab: the terminal state and the background task that feeds it, from a
 //! server or from a shell of this computer.
-use crate::files::{self, Progress};
+use crate::files::{self, Disk, Progress};
 use crate::forward::{self, Board, Rule};
 use crate::local::{Console, Shell};
+use crate::server::Server;
 use crate::ssh::{Ask, Connection, Profile, Result};
 use crate::stats::{self, Stats};
 use crate::{clip, view};
@@ -38,7 +39,14 @@ pub enum Status {
 pub struct Replace {
     pub names: Vec<String>,
     pub dir: String,
-    pub reply: oneshot::Sender<bool>,
+    pub reply: oneshot::Sender<Taken>,
+}
+
+/// What to do with names that are taken; dropping the reply cancels.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Taken {
+    Replace,
+    Skip,
 }
 
 pub enum Load {
@@ -59,7 +67,7 @@ pub struct Shared {
     pub load: Load,
 }
 
-type Wake = Arc<dyn Fn() + Send + Sync>;
+pub type Wake = Arc<dyn Fn() + Send + Sync>;
 
 #[derive(Clone)]
 pub struct Proxy {
@@ -114,6 +122,8 @@ pub struct Session {
     /// What the forwarded ports are doing.
     pub ports: Board,
     rules: watch::Sender<Vec<Rule>>,
+    pub server: Arc<Server>,
+    pub wake: Wake,
 }
 
 impl Session {
@@ -130,7 +140,7 @@ impl Session {
             me.forward(&p.forwards);
         }
         rt.spawn(async move {
-            let shared = task.shared.clone();
+            let (shared, server) = (task.shared.clone(), task.server.clone());
             let (result, end) = match target {
                 Target::Server(p) => (task.run(p, rx).await, "Connection closed"),
                 Target::Local(s) => (task.run_local(&s, rx).await, "The shell has ended"),
@@ -141,6 +151,7 @@ impl Session {
             };
             shared.lock().unwrap().status = Status::Closed(why);
             wake();
+            server.disconnect().await;
         });
         me
     }
@@ -164,8 +175,9 @@ impl Session {
         let (watched, watch_rx) = watch::channel(false);
         let (rules, rules_rx) = watch::channel(vec![]);
         let ports = Board::default();
-        let task = Task { rules: rules_rx, ports: ports.clone(), watched: watch_rx, term: term.clone(), shared: shared.clone(), size: size.clone(), wake };
-        (Self { local, term, shared, size, tx, watched, ports, rules }, task, rx)
+        let server = Server::new(asker(shared.clone(), wake.clone()));
+        let task = Task { server: server.clone(), rules: rules_rx, ports: ports.clone(), watched: watch_rx, term: term.clone(), shared: shared.clone(), size: size.clone(), wake: wake.clone() };
+        (Self { local, term, shared, size, tx, watched, ports, rules, server, wake }, task, rx)
     }
 
     /// Whether anyone is looking at the load of the server.
@@ -192,7 +204,21 @@ impl Drop for Windows {
     }
 }
 
+/// Queues questions for the window.
+fn asker(shared: Arc<Mutex<Shared>>, wake: Wake) -> crate::ssh::Asker {
+    Arc::new(move |a| {
+        let mut s = shared.lock().unwrap();
+        match a {
+            Ask::Note(text) => s.notice = Some((text, true)),
+            a => s.asks.push_back(a),
+        }
+        drop(s);
+        wake();
+    })
+}
+
 struct Task {
+    server: Arc<Server>,
     rules: watch::Receiver<Vec<Rule>>,
     ports: Board,
     watched: watch::Receiver<bool>,
@@ -248,16 +274,7 @@ impl Task {
     }
 
     async fn run(&self, profile: Profile, mut rx: mpsc::UnboundedReceiver<Cmd>) -> Result<()> {
-        let (shared, wake) = (self.shared.clone(), self.wake.clone());
-        let ask = Arc::new(move |a| {
-            let mut s = shared.lock().unwrap();
-            match a {
-                Ask::Note(text) => s.notice = Some((text, true)),
-                a => s.asks.push_back(a),
-            }
-            drop(s);
-            wake();
-        });
+        let ask = asker(self.shared.clone(), self.wake.clone());
         let conn = tokio::select! {
             c = Connection::open(&profile, ask) => Arc::new(c?),
             // The tab was closed while connecting.
@@ -265,6 +282,7 @@ impl Task {
         };
         // With it the password, which isn't needed any more.
         drop(profile);
+        self.server.connect(&conn);
         let _windows = Windows(conn.clone());
         let WindowSize { num_cols, num_lines, .. } = *self.size.lock().unwrap();
         let (mut out, input) = conn.shell(num_cols.into(), num_lines.into()).await?;
@@ -314,73 +332,111 @@ impl Task {
                     None => return Ok(()),
                     Some(Cmd::Input(b)) => input.data_bytes(b).await?,
                     Some(Cmd::Resize(c, r)) => input.window_change(c.into(), r.into(), 0, 0).await?,
-                    Some(Cmd::CopyRemote(s)) => self.background(copy_remote(conn.clone(), s, self.shared.clone(), self.wake.clone())),
-                    Some(Cmd::Upload(f)) => self.background(upload(conn.clone(), f, self.shared.clone(), self.wake.clone())),
+                    Some(Cmd::CopyRemote(s)) => self.background(copy_remote(conn.clone(), self.server.clone(), s, self.shared.clone(), self.wake.clone())),
+                    Some(Cmd::Upload(f)) => self.background(upload(conn.clone(), self.server.clone(), f, self.shared.clone(), self.wake.clone())),
                 },
             }
         }
     }
 
     fn background(&self, job: impl Future<Output = Result<String>> + Send + 'static) {
-        let (shared, wake) = (self.shared.clone(), self.wake.clone());
-        tokio::spawn(async move {
-            let notice = match job.await {
-                Ok(s) => (s, false),
-                Err(e) if e.to_string() == "cancelled" => ("Cancelled".into(), false),
-                Err(e) => (e.to_string(), true),
-            };
-            shared.lock().unwrap().notice = Some(notice);
-            wake();
-        });
+        tokio::spawn(report(job, self.shared.clone(), self.wake.clone()));
     }
+}
+
+/// Runs a job and tells how it ended.
+pub async fn report(job: impl Future<Output = Result<String>>, shared: Arc<Mutex<Shared>>, wake: Wake) {
+    let notice = match job.await {
+        Ok(s) => (s, false),
+        Err(e) if e.to_string() == "cancelled" => ("Cancelled".into(), false),
+        Err(e) => (e.to_string(), true),
+    };
+    shared.lock().unwrap().notice = Some(notice).filter(|n| !n.0.is_empty());
+    wake();
 }
 
 const NO_DIR: &str = "Can't tell the current folder on the server (this happens inside sudo, for example)";
 
-async fn copy_remote(c: Arc<Connection>, selected: String, shared: Arc<Mutex<Shared>>, wake: Wake) -> Result<String> {
-    let sftp = Arc::new(files::sftp(&c).await?);
-    let home = sftp.canonicalize(".").await?;
+async fn copy_remote(c: Arc<Connection>, server: Arc<Server>, selected: String, shared: Arc<Mutex<Shared>>, wake: Wake) -> Result<String> {
+    let home = server.plain().await?.canonicalize(".").await?;
     let cwd = c.current_dir().await.unwrap_or(None);
     let path = files::resolve(cwd.as_deref(), &home, &selected)
         .ok_or_else(|| if cwd.is_none() { format!("{NO_DIR}. Select a full path instead.") } else { "Select a single file name or path".into() })?;
-    let entries = files::walk(&sftp, &path).await.map_err(|e| format!("{path}: {e}"))?;
-    let count = entries.iter().filter(|e| !e.is_dir).count();
+    offer(server, vec![path], shared, wake).await
+}
+
+/// Puts files and folders of the server on the clipboard.
+pub async fn offer(server: Arc<Server>, paths: Vec<String>, shared: Arc<Mutex<Shared>>, wake: Wake) -> Result<String> {
+    let list: Vec<_> = paths.iter().map(|p| (p.clone(), files::safe_name(Some(files::split(p).1).filter(|n| !n.is_empty()).as_deref().unwrap_or("root")))).collect();
+    let (entries, _) = files::walk(&Disk::Server(server.clone()), &list, true).await?;
+    let count = entries.iter().filter(|e| !e.meta.dir).count();
     if count == 0 {
-        return Err(format!("{path}: this folder has no files").into());
+        return Err(if paths.len() == 1 { format!("{}: this folder has no files", paths[0]) } else { "These folders have no files".into() }.into());
     }
     let progress = Arc::new(Progress::default());
-    progress.total.store(entries.iter().map(|e| e.size).sum(), Relaxed);
-    let name = entries[0].rel.clone();
+    progress.total.store(entries.iter().map(|e| e.meta.size).sum(), Relaxed);
     {
         let mut s = shared.lock().unwrap();
         // Offers nobody is downloading are replaced by the new one.
         s.transfers.retain(|t| t.1.active());
-        s.transfers.push((format!("Downloading {name}"), progress.clone()));
+        s.transfers.push((if list.len() == 1 { format!("Downloading {}", list[0].1) } else { format!("Downloading {} items", list.len()) }, progress.clone()));
     }
-    clip::offer(clip::Offer { entries, sftp, progress, wake }).await?;
-    Ok(if count == 1 { format!("Copied {path}") } else { format!("Copied {path} ({count} files)") })
+    clip::offer(clip::Offer { entries, server, progress, wake }).await?;
+    Ok(match paths.as_slice() {
+        [path] if count == 1 => format!("Copied {path}"),
+        [path] => format!("Copied {path} ({count} files)"),
+        _ => format!("Copied {} items ({count} files)", paths.len()),
+    })
 }
 
-async fn upload(c: Arc<Connection>, list: Vec<PathBuf>, shared: Arc<Mutex<Shared>>, wake: Wake) -> Result<String> {
+async fn upload(c: Arc<Connection>, server: Arc<Server>, list: Vec<PathBuf>, shared: Arc<Mutex<Shared>>, wake: Wake) -> Result<String> {
     let dir = c.current_dir().await?.ok_or(NO_DIR)?;
-    let sftp = files::sftp(&c).await?;
-    let names = files::conflicts(&sftp, &list, &dir).await?;
+    let list = list.iter().map(|p| Ok((p.to_str().ok_or("a file name is not valid text")?.to_owned(), files::join(&dir, p.file_name().and_then(|n| n.to_str()).ok_or("this item has no name")?)))).collect::<Result<Vec<_>>>()?;
+    transfer(Disk::Here, list, Disk::Server(server), dir, false, shared, wake).await
+}
+
+/// Copies or moves into the folder `dir`, asks about names that are taken,
+/// and shows the progress.
+pub async fn transfer(from: Disk, mut list: Vec<(String, String)>, to: Disk, dir: String, cut: bool, shared: Arc<Mutex<Shared>>, wake: Wake) -> Result<String> {
+    // Goes on even if the session is closed meanwhile.
+    let _connected = [&from, &to].map(|d| match d {
+        Disk::Server(s) => s.connection().ok(),
+        Disk::Here => None,
+    });
+    let names = files::taken(&to, &list).await?;
     if !names.is_empty() {
         let (reply, answer) = oneshot::channel();
-        shared.lock().unwrap().replace.push_back(Replace { names, dir: dir.clone(), reply });
+        shared.lock().unwrap().replace.push_back(Replace { names: names.clone(), dir: dir.clone(), reply });
         wake();
-        if !answer.await.unwrap_or(false) {
-            return Err("cancelled".into());
+        if answer.await.map_err(|_| "cancelled")? == Taken::Skip {
+            list.retain(|(_, to)| !names.contains(&files::split(to).1));
+            if list.is_empty() {
+                return Err("cancelled".into());
+            }
         }
     }
     let progress = Arc::new(Progress::default());
-    shared.lock().unwrap().transfers.push((format!("Uploading to {dir}"), progress.clone()));
-    wake();
+    let verb = match (cut, from.is_here(), to.is_here()) {
+        (true, ..) => "Moving",
+        (_, true, false) => "Uploading",
+        (_, false, true) => "Downloading",
+        _ => "Copying",
+    };
+    shared.lock().unwrap().transfers.push((format!("{verb} to {dir}"), progress.clone()));
     let busy = progress.begin(&dir);
-    let result = files::upload(&sftp, &list, &dir, &progress).await;
+    wake();
+    let result = match &from {
+        _ if cut => files::shift(&from, &list, &to, &progress).await,
+        Disk::Server(s) if from.same(&to) => files::copy_there(s, &list, &progress).await.map(|()| 0),
+        _ => files::copy(&from, &list, &to, &progress).await,
+    };
     drop(busy);
     shared.lock().unwrap().transfers.retain(|t| !Arc::ptr_eq(&t.1, &progress));
-    let _ = sftp.close().await;
-    result.map_err(|e| if e.to_string() == "cancelled" { e } else { format!("{dir}: {e}").into() })?;
-    Ok(if list.len() == 1 { format!("Uploaded 1 item to {dir}") } else { format!("Uploaded {} items to {dir}", list.len()) })
+    let skipped = result?;
+    let done = match verb { "Moving" => "Moved", "Uploading" => "Uploaded", "Downloading" => "Downloaded", _ => "Copied" };
+    let mut text = if list.len() == 1 { format!("{done} 1 item to {dir}") } else { format!("{done} {} items to {dir}", list.len()) };
+    if skipped > 0 {
+        text += &format!(", without {skipped} links to folders or special files");
+    }
+    Ok(text)
 }
