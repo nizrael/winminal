@@ -54,6 +54,9 @@ struct Side {
     /// Row, counting ".." as the first one if it is there.
     cursor: usize,
     marked: HashSet<String>,
+    /// The row of the cursor was chosen by itself, with a click or the arrows.
+    /// Ctrl with a click then adds to it, like in Explorer.
+    picked: bool,
     /// Where a range selected with Shift begins.
     anchor: usize,
     /// Bring the cursor into view.
@@ -239,7 +242,7 @@ impl Panels {
                         Ok((path, all)) => {
                             let same = s.path == path;
                             let select = select.or(s.name_at(s.cursor).filter(|_| same));
-                            let row = s.cursor;
+                            let (row, before) = (s.cursor, s.name_at(s.cursor));
                             (s.path, s.all, s.problem) = (path, all, None);
                             if !same {
                                 s.marked.clear();
@@ -248,6 +251,7 @@ impl Panels {
                             // The next one takes the place of what was deleted.
                             s.cursor = select.and_then(|n| s.row_of(&n)).unwrap_or(if same { row } else { 0 }).min(s.rows().saturating_sub(1));
                             (s.anchor, s.follow) = (s.cursor, true);
+                            s.picked &= same && s.name_at(s.cursor) == before;
                             let there: HashSet<_> = s.all.iter().map(|e| &e.name).collect();
                             s.marked.retain(|m| there.contains(m));
                         }
@@ -419,6 +423,9 @@ impl Panels {
         if ground.clicked() || ground.secondary_clicked() {
             self.active = side;
         }
+        if ground.clicked() {
+            self.sides[side].clear();
+        }
         let here = self.sides[side].here;
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
@@ -505,10 +512,11 @@ impl Panels {
                 let s = &self.sides[side];
                 let entry = s.entry(row);
                 let marked = entry.is_some_and(|e| s.marked.contains(&e.name));
+                let picked = row == s.cursor && s.picked();
                 let p = ui.painter();
-                if marked {
+                if marked || picked && active {
                     p.rect_filled(rect, 6.0, pal().select);
-                } else if row == s.cursor && active {
+                } else if picked || row == s.cursor && active {
                     p.rect_filled(rect, 6.0, pal().hover);
                 } else if r.hovered() {
                     p.rect_filled(rect, 6.0, pal().card);
@@ -530,17 +538,7 @@ impl Panels {
             self.active = side;
             let m = ui.input(|i| i.modifiers);
             let s = &mut self.sides[side];
-            let known = s.entry(row).is_some_and(|e| s.marked.contains(&e.name));
-            if m.shift && !drag {
-                s.range(row);
-            } else if m.command && !right && !drag {
-                s.toggle(row);
-                s.anchor = row;
-            } else if !((right || drag) && known) {
-                s.marked.clear();
-                s.anchor = row;
-            }
-            s.cursor = row;
+            s.click(row, m.shift && !drag, m.command && !right && !drag, right || drag);
             if twice {
                 *act = Some(Act::Open);
             }
@@ -550,7 +548,8 @@ impl Panels {
         }
         let s = &self.sides[side];
         let (mut n, mut bytes) = (0, 0);
-        for e in s.all.iter().filter(|e| s.marked.contains(&e.name)) {
+        let picked = s.entry(s.cursor).filter(|_| s.picked());
+        for e in s.all.iter().filter(|e| s.marked.contains(&e.name)).chain(picked) {
             (n, bytes) = (n + 1, bytes + e.meta.size);
         }
         let text = if n > 0 {
@@ -765,9 +764,8 @@ impl Panels {
                     self.search.1 = now;
                     let first = s.list.iter().position(|i| s.all[*i].name.to_lowercase().starts_with(&self.search.0));
                     if let Some(i) = first {
-                        s.marked.clear();
-                        s.cursor = i + s.up() as usize;
-                        (s.anchor, s.follow) = (s.cursor, true);
+                        s.click(i + s.up() as usize, false, false, false);
+                        s.follow = true;
                     }
                 }
                 egui::Event::Key { key, pressed: true, modifiers: m, .. } => {
@@ -812,7 +810,7 @@ impl Panels {
                             None
                         }
                         Key::Escape => {
-                            s.marked.clear();
+                            s.clear();
                             None
                         }
                         _ => continue,
@@ -1107,7 +1105,7 @@ impl Panels {
             }
             Some(Dialog::Delete(side, paths)) => {
                 let (d, shared, wake) = (disk(side), x.session.shared.clone(), x.session.wake.clone());
-                self.sides[side].marked.clear();
+                self.sides[side].clear();
                 self.job(x, async move {
                     // Without a number: nobody knows how much is inside.
                     let progress = Arc::new(Progress::default());
@@ -1122,7 +1120,7 @@ impl Panels {
             }
             Some(Dialog::Send { from, cut, paths }) => {
                 let d = disk(from);
-                self.sides[from].marked.clear();
+                self.sides[from].clear();
                 self.send(x, d, paths, 1 - from, cut);
             }
             Some(Dialog::Rights { paths, mode, owner, old, inside, .. }) => {
@@ -1143,7 +1141,7 @@ impl Panels {
     /// Puts the cursor on a name that is about to appear.
     fn expect(&mut self, side: usize, name: &str) {
         let s = &mut self.sides[side];
-        s.marked.clear();
+        s.clear();
         s.all.push(Entry { name: name.into(), meta: Default::default(), link: None, hidden: false });
         s.arrange(self.sort);
         s.cursor = s.row_of(name).unwrap_or(0);
@@ -1207,6 +1205,35 @@ impl Side {
         if marked.is_empty() { self.name_at(self.cursor).map(|n| join(&self.path, &n)).into_iter().collect() } else { marked }
     }
 
+    fn picked(&self) -> bool {
+        self.picked && self.marked.is_empty() && self.entry(self.cursor).is_some()
+    }
+
+    /// Nothing is selected any more; the cursor stays.
+    fn clear(&mut self) {
+        self.marked.clear();
+        self.picked = false;
+    }
+
+    /// `keep`: a click on something selected leaves the selection as it is,
+    /// because it is about to be dragged or opens the menu.
+    fn click(&mut self, row: usize, shift: bool, ctrl: bool, keep: bool) {
+        if shift {
+            self.range(row);
+        } else if ctrl {
+            if self.picked() {
+                self.toggle(self.cursor);
+            }
+            self.picked = false;
+            self.toggle(row);
+            self.anchor = row;
+        } else if !(keep && self.name_at(row).is_some_and(|n| self.marked.contains(&n))) {
+            self.marked.clear();
+            (self.anchor, self.picked) = (row, true);
+        }
+        self.cursor = row;
+    }
+
     fn toggle(&mut self, row: usize) {
         if let Some(name) = self.name_at(row) && !self.marked.remove(&name) {
             self.marked.insert(name);
@@ -1217,6 +1244,7 @@ impl Side {
     fn range(&mut self, row: usize) {
         let (a, b) = (self.anchor.min(row), self.anchor.max(row));
         self.marked = (a..=b).filter_map(|r| self.name_at(r)).collect();
+        self.picked = false;
     }
 
     fn move_by(&mut self, step: isize, mark: bool) {
@@ -1225,6 +1253,7 @@ impl Side {
             self.range(row);
         } else {
             self.anchor = row;
+            self.picked = self.marked.is_empty();
         }
         (self.cursor, self.follow) = (row, true);
     }
@@ -1396,6 +1425,42 @@ mod tests {
         s.marked.clear();
         s.move_by(100, false);
         assert_eq!(s.chosen(), ["/srv/c"]);
+    }
+
+    #[test]
+    fn clicks_select_like_in_explorer() {
+        let mut s = side(&[("a", false, 1), ("b", false, 1), ("c", false, 1), ("d", false, 1)]);
+        // The cursor of a folder just opened isn't a choice yet.
+        s.cursor = 1;
+        s.click(2, false, true, false);
+        assert_eq!(s.chosen(), ["/srv/b"]);
+        // The first one, chosen with a plain click, belongs to the selection.
+        s.click(1, false, false, false);
+        assert!(s.picked());
+        s.click(3, false, true, false);
+        s.click(4, false, true, false);
+        assert_eq!(s.chosen(), ["/srv/a", "/srv/c", "/srv/d"]);
+        s.click(3, false, true, false);
+        assert_eq!(s.chosen(), ["/srv/a", "/srv/d"]);
+        // Dragging or the menu keep the selection, unless it begins elsewhere.
+        s.click(4, false, false, true);
+        assert_eq!(s.chosen(), ["/srv/a", "/srv/d"]);
+        s.click(2, false, false, true);
+        assert_eq!(s.chosen(), ["/srv/b"]);
+        s.click(4, true, false, false);
+        assert_eq!(s.chosen(), ["/srv/b", "/srv/c", "/srv/d"]);
+        // The arrows move the choice along; a second click with Ctrl takes it back.
+        s.click(1, false, false, false);
+        s.move_by(1, false);
+        assert_eq!((s.picked(), s.chosen()), (true, vec!["/srv/b".to_owned()]));
+        s.click(2, false, true, false);
+        assert!(!s.picked() && s.marked.is_empty());
+        s.click(3, false, true, false);
+        assert_eq!(s.chosen(), ["/srv/c"]);
+        // The way up is never part of it.
+        s.click(0, false, false, false);
+        s.click(1, false, true, false);
+        assert_eq!(s.chosen(), ["/srv/a"]);
     }
 
     #[test]
