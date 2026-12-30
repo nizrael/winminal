@@ -4,6 +4,7 @@ pub mod clip;
 pub mod dpi;
 pub mod edit;
 pub mod editor;
+pub mod encoding;
 pub mod files;
 pub mod find;
 pub mod forward;

@@ -1,11 +1,12 @@
 //! Shows a file without changing it, also a large one or one that isn't text.
+use crate::encoding::{self, Encoding};
 use crate::files::Disk;
 use crate::find::Find;
 use crate::look::pal;
 use crate::page::{Page, Style};
 use crate::session::Wake;
 use crate::syntax;
-use crate::text::{self, Text};
+use crate::text::Text;
 use eframe::egui::{self, Key, Modifiers, RichText};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
@@ -15,14 +16,15 @@ const LIMIT: u64 = 100 << 20;
 
 struct Loaded {
     page: Page,
-    encoding: &'static str,
+    encoding: Option<Encoding>,
+    name: String,
     exact: bool,
 }
 
 pub enum Done {
     Close,
     /// Go on in the editor at this line.
-    Edit(usize),
+    Edit(usize, Option<Encoding>),
 }
 
 pub struct Viewer {
@@ -49,7 +51,7 @@ impl Drop for Viewer {
 }
 
 impl Viewer {
-    pub fn open(rt: &tokio::runtime::Handle, wake: Wake, disk: Disk, path: String) -> Self {
+    pub fn open(rt: &tokio::runtime::Handle, wake: Wake, disk: Disk, path: String, line: usize, chosen: Option<Encoding>) -> Self {
         let (progress, result): (Arc<(AtomicU64, AtomicU64)>, Arc<Mutex<_>>) = Default::default();
         let (d, p, pr, re) = (disk.clone(), path.clone(), progress.clone(), result.clone());
         let loading = rt.spawn(async move {
@@ -77,9 +79,12 @@ impl Viewer {
                 }
                 let name = crate::files::split(&p).1.to_owned();
                 Ok::<_, crate::ssh::Error>(tokio::task::spawn_blocking(move || {
-                    let d = text::decode(data);
-                    let language = if d.name == "not a text file" { Default::default() } else { syntax::language(&name, &d.text) };
-                    Loaded { page: Page::new(Text::new(d.text), language), encoding: d.name, exact: d.exact }
+                    let d = encoding::decode(data, chosen);
+                    let language = if d.encoding.is_none() { Default::default() } else { syntax::language(&name, &d.text) };
+                    let (name, encoding, exact) = (d.name(), d.encoding, d.exact);
+                    let mut page = Page::new(Text::new(d.text), language);
+                    page.go_to_line(line);
+                    Loaded { page, encoding, name, exact }
                 }).await?)
             };
             let r = read.await.map_err(|e| e.to_string());
@@ -89,7 +94,7 @@ impl Viewer {
         Self { disk, path, loading, progress, result, file: None, problem: None, find: None, wrap: false }
     }
 
-    pub fn show(&mut self, ui: &mut egui::Ui, style: &Style, keys: bool) -> Option<Done> {
+    pub fn show(&mut self, ui: &mut egui::Ui, rt: &tokio::runtime::Handle, wake: &Wake, style: &Style, keys: bool) -> Option<Done> {
         match self.result.lock().unwrap().take() {
             Some(Ok(f)) => self.file = Some(f),
             Some(Err(e)) => self.problem = Some(e),
@@ -148,19 +153,28 @@ impl Viewer {
             f.page.show(ui, id, area, style, keys, self.find.as_ref().map(|f| &f.search));
             ui.advance_cursor_after_rect(area);
             let (n, bytes) = (f.page.text.lines(), f.page.selection().len());
-            let mut foot = format!("{n} line{}   ·   {}", if n == 1 { "" } else { "s" }, f.encoding);
+            let mut foot = format!("{n} line{}", if n == 1 { "" } else { "s" });
             if bytes > 0 {
                 let chars = f.page.text.as_str()[f.page.selection()].chars().take(1_000_000).count();
                 foot += &if chars < 1_000_000 { format!("   ·   {chars} selected") } else { "   ·   more than a million selected".into() };
             }
-            ui.label(RichText::new(foot).color(pal().muted).size(12.0));
-            if edit && !f.exact {
-                self.problem = Some(format!("The editor is only for UTF-8 text; this file is {}", if f.encoding == "not a text file" { "not text" } else { f.encoding }));
-            } else if edit && f.page.text.as_str().len() as u64 > crate::editor::LIMIT {
+            let mut other = None;
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(foot).color(pal().muted).size(12.0));
+                encoding::button(ui, &f.name, "Read the file in another encoding", |ui| other = encoding::choose(ui, f.encoding));
+            });
+            let row = if f.page.sees(f.page.cursor) { f.page.text.row_of(f.page.cursor) } else { f.page.top() };
+            let line = f.page.text.line(row).0;
+            if other.is_some() {
+                let new = Self::open(rt, wake.clone(), self.disk.clone(), self.path.clone(), line, other);
+                let old = std::mem::replace(self, new);
+                self.wrap = old.wrap;
+            } else if edit && self.progress.0.load(Relaxed) > crate::editor::LIMIT {
                 self.problem = Some("The file is too large for the editor, up to 20 MB is possible".into());
+            } else if edit && !f.exact {
+                self.problem = Some(if f.encoding.is_none() { "This is not a text file, so it can't be edited" } else { "Some bytes of this file don't fit its encoding and would get lost, so it can't be edited. Another encoding may fit (below)" }.into());
             } else if edit {
-                let row = if f.page.sees(f.page.cursor) { f.page.text.row_of(f.page.cursor) } else { f.page.top() };
-                return Some(Done::Edit(f.page.text.line(row).0));
+                return Some(Done::Edit(line, f.encoding));
             }
         } else if self.problem.is_none() {
             let (now, all) = (self.progress.0.load(Relaxed), self.progress.1.load(Relaxed));

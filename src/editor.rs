@@ -1,5 +1,6 @@
 //! Text editor for one file of this computer or of a server.
 use crate::edit::{self, Edit};
+use crate::encoding::{self, Encoding, UTF8};
 use crate::files::Disk;
 use crate::find::Find;
 use crate::look::{Look, pal, primary, secondary};
@@ -13,39 +14,36 @@ use std::sync::{Arc, Mutex};
 /// Every change moves what is behind it, so typing would get slow in larger files.
 pub const LIMIT: u64 = 20 << 20;
 
-/// How the bytes of a file and the text in the editor belong together.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-struct Shape {
-    bom: bool,
-    /// All lines end the way Windows does it.
-    crlf: bool,
-}
-
-fn decode(mut data: Vec<u8>) -> Result<(String, Shape), &'static str> {
-    let bom = data.starts_with(b"\xef\xbb\xbf");
-    if bom {
-        data.drain(..3);
-    }
-    let text = String::from_utf8(data).map_err(|_| "this is not a text file (or not UTF-8). F3 can show it")?;
-    if text.contains('\0') {
-        return Err("this is not a text file. F3 can show it");
-    }
+/// Lines of the editor end with a single sign. True when all in the file end the
+/// way Windows does it; with mixed ends nothing is touched, so that only real
+/// changes are saved.
+fn unify(text: String) -> (String, bool) {
     let n = text.matches('\n').count();
-    // With mixed ends nothing is touched, so that only real changes are saved.
     let crlf = n > 0 && text.matches("\r\n").count() == n;
-    Ok((if crlf { text.replace("\r\n", "\n") } else { text }, Shape { bom, crlf }))
+    (if crlf { text.replace("\r\n", "\n") } else { text }, crlf)
 }
 
-fn encode(text: &str, s: Shape) -> Vec<u8> {
-    let mut out = if s.bom { b"\xef\xbb\xbf".to_vec() } else { vec![] };
-    if s.crlf { out.extend(text.replace("\r\n", "\n").replace('\n', "\r\n").bytes()) } else { out.extend(text.bytes()) }
-    out
+fn encode(text: &str, crlf: bool, e: Encoding) -> Result<Vec<u8>, usize> {
+    if crlf {
+        // The place of a problem is needed in the text of the editor.
+        e.encode(&text.replace("\r\n", "\n").replace('\n', "\r\n")).map_err(|_| e.encode(text).err().unwrap_or(0))
+    } else {
+        e.encode(text)
+    }
+}
+
+/// A file as it was read.
+struct Loaded {
+    page: Box<Page>,
+    crlf: bool,
+    encoding: Encoding,
+    print: Vec<u8>,
 }
 
 enum Event {
-    Read(Result<(Box<Page>, Shape, Vec<u8>), String>),
-    /// Number of the text, and the print of the file.
-    Saved(u64, Vec<u8>),
+    Read(Result<Loaded, String>),
+    /// Number of the text, its encoding, and the print of the file.
+    Saved(u64, Encoding, Vec<u8>),
     /// Someone else has changed the file.
     Conflict,
     Failed(String),
@@ -61,7 +59,10 @@ pub struct Editor {
     disk: Disk,
     pub path: String,
     page: Option<Box<Page>>,
-    shape: Shape,
+    crlf: bool,
+    /// Used for saving, and what the file has now.
+    encoding: Encoding,
+    in_file: Encoding,
     /// The print of the file as it was read or saved last.
     file: Vec<u8>,
     busy: bool,
@@ -75,7 +76,7 @@ pub struct Editor {
 }
 
 impl Editor {
-    pub fn open(rt: &tokio::runtime::Handle, wake: Wake, disk: Disk, path: String, line: usize) -> Self {
+    pub fn open(rt: &tokio::runtime::Handle, wake: Wake, disk: Disk, path: String, line: usize, chosen: Option<Encoding>) -> Self {
         let events: Arc<Mutex<Vec<Event>>> = Default::default();
         let (d, p, e) = (disk.clone(), path.clone(), events.clone());
         rt.spawn(async move {
@@ -89,13 +90,19 @@ impl Editor {
                 }
                 let data = d.read(&p, LIMIT).await?;
                 tokio::task::spawn_blocking(move || {
-                    let file = print(&data);
-                    let (text, shape) = decode(data).map_err(|e| format!("{p}: {e}"))?;
+                    let print = print(&data);
+                    let d = encoding::decode(data, chosen);
+                    let encoding = match d.encoding {
+                        None => return Err(format!("{p}: this is not a text file. F3 can show it").into()),
+                        Some(e) if !d.exact => return Err(format!("{p}: some bytes don't fit the encoding {} and would get lost. F3 can show the file, also in another encoding", e.name()).into()),
+                        Some(e) => e,
+                    };
+                    let (text, crlf) = unify(d.text);
                     let (language, tab) = (syntax::language(&crate::files::split(&p).1, &text), edit::tab(&p, &text));
                     let mut page = Page::new(Text::new(text), language);
                     page.edit = Some(Edit::new(tab));
                     page.go_to_line(line);
-                    Ok((Box::new(page), shape, file))
+                    Ok(Loaded { page: Box::new(page), crlf, encoding, print })
                 }).await?
             };
             let r = read.await.map_err(|e: crate::ssh::Error| e.to_string());
@@ -103,13 +110,13 @@ impl Editor {
             wake();
         });
         Self {
-            disk, path, page: None, shape: Shape::default(), file: vec![], busy: false, leaving: false, problem: None, ask: None, events, wrap: false, find: None,
+            disk, path, page: None, crlf: false, encoding: UTF8, in_file: UTF8, file: vec![], busy: false, leaving: false, problem: None, ask: None, events, wrap: false, find: None,
         }
     }
 
     /// Whether something would be lost.
     pub fn changed(&self) -> bool {
-        self.page.as_ref().is_some_and(|p| p.changed())
+        self.page.as_ref().is_some_and(|p| p.changed()) || self.encoding != self.in_file
     }
 
     pub fn dialog_open(&self) -> bool {
@@ -132,12 +139,25 @@ impl Editor {
     }
 
     fn save(&mut self, rt: &tokio::runtime::Handle, wake: Wake, force: bool) {
-        let Some(page) = &self.page else { return };
-        if self.busy || !force && !self.changed() {
+        let changed = self.changed();
+        let Some(page) = &mut self.page else { return };
+        if self.busy || !force && !changed {
             return;
         }
+        let encoding = self.encoding;
+        let new = match encode(page.text.as_str(), self.crlf, encoding) {
+            Ok(d) => d,
+            Err(at) => {
+                let c = page.text.as_str()[at..].chars().next().unwrap_or_default();
+                let line = page.text.line(page.text.row_of(at)).0 + 1;
+                page.select(at..at + c.len_utf8());
+                self.problem = Some(format!("Not saved: there is no “{c}” (line {line}) in the encoding {}. Remove it, or choose UTF-8 below", encoding.name()));
+                self.leaving = false;
+                return;
+            }
+        };
         (self.busy, self.problem) = (true, None);
-        let (disk, path, old, new, rev, events) = (self.disk.clone(), self.path.clone(), self.file.clone(), encode(page.text.as_str(), self.shape), page.rev, self.events.clone());
+        let (disk, path, old, rev, events) = (self.disk.clone(), self.path.clone(), self.file.clone(), page.rev, self.events.clone());
         rt.spawn(async move {
             let job = async {
                 // A deleted file is simply written again.
@@ -145,7 +165,7 @@ impl Editor {
                     return Ok(Event::Conflict);
                 }
                 disk.write(&path, &new).await?;
-                Ok::<_, crate::ssh::Error>(Event::Saved(rev, print(&new)))
+                Ok::<_, crate::ssh::Error>(Event::Saved(rev, encoding, print(&new)))
             };
             let e = job.await.unwrap_or_else(|e| Event::Failed(if e.to_string() == "cancelled" { "Not saved".into() } else { e.to_string() }));
             events.lock().unwrap().push(e);
@@ -158,9 +178,9 @@ impl Editor {
             self.busy = false;
             match e {
                 Event::Read(Err(e)) => self.problem = Some(e),
-                Event::Read(Ok((page, shape, file))) => (self.page, self.shape, self.file) = (Some(page), shape, file),
-                Event::Saved(rev, file) => {
-                    self.file = file;
+                Event::Read(Ok(l)) => (self.page, self.crlf, self.encoding, self.in_file, self.file) = (Some(l.page), l.crlf, l.encoding, l.encoding, l.print),
+                Event::Saved(rev, encoding, file) => {
+                    (self.file, self.in_file) = (file, encoding);
                     if let Some(e) = self.page.as_mut().and_then(|p| p.edit.as_mut()) {
                         e.saved = rev;
                     }
@@ -239,7 +259,7 @@ impl Editor {
             page.wrap = self.wrap;
             page.show(ui, id, area, style, keys, self.find.as_ref().map(|f| &f.search));
             ui.advance_cursor_after_rect(area);
-            self.foot(ui);
+            self.foot(ui, rt, wake);
         } else if self.problem.is_none() {
             ui.label(RichText::new("Loading…").color(pal().muted));
         }
@@ -296,19 +316,44 @@ impl Editor {
             Some(Ask::Leave) if other => return true,
             Some(Ask::Conflict) if other => self.save(rt, wake.clone(), true),
             Some(Ask::Conflict) if yes => {
-                *self = Self { wrap: self.wrap, ..Self::open(rt, wake.clone(), self.disk.clone(), self.path.clone(), 0) };
+                self.again(rt, wake, Some(self.in_file));
             }
             _ => self.leaving = false,
         }
         false
     }
 
-    fn foot(&self, ui: &mut egui::Ui) {
+    /// Reads the file once more, staying at the same line.
+    fn again(&mut self, rt: &tokio::runtime::Handle, wake: &Wake, encoding: Option<Encoding>) {
+        let line = self.page.as_ref().map_or(0, |p| p.text.line(p.text.row_of(p.cursor)).0);
+        *self = Self { wrap: self.wrap, ..Self::open(rt, wake.clone(), self.disk.clone(), self.path.clone(), line, encoding) };
+    }
+
+    fn foot(&mut self, ui: &mut egui::Ui, rt: &tokio::runtime::Handle, wake: &Wake) {
         let Some(p) = &self.page else { return };
         let line = p.text.line(p.text.row_of(p.cursor)).0 + 1;
         let column = p.text.as_str()[p.line_start(p.cursor)..p.cursor].chars().count() + 1;
-        let ends = if self.shape.crlf { "Windows line ends" } else { "Unix line ends" };
-        ui.label(RichText::new(format!("Line {line}, column {column}   ·   {ends}   ·   UTF-8{}", if self.shape.bom { " with BOM" } else { "" })).color(pal().muted).size(12.0));
+        let ends = if self.crlf { "Windows line ends" } else { "Unix line ends" };
+        let (mut read, mut write) = (None, None);
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(format!("Line {line}, column {column}   ·   {ends}")).color(pal().muted).size(12.0));
+            encoding::button(ui, &self.encoding.name(), "Encoding of the file", |ui| {
+                ui.set_min_width(200.0);
+                // Reading again would lose the changes.
+                ui.add_enabled_ui(!self.changed() && !self.busy, |ui| {
+                    ui.menu_button("Read it again as", |ui| read = encoding::choose(ui, Some(self.encoding))).response
+                        .on_hover_text("When the letters look wrong").on_disabled_hover_text("Save or undo your changes first");
+                });
+                ui.menu_button("Save it in", |ui| write = encoding::choose(ui, Some(self.encoding))).response.on_hover_text("The text stays, the file changes with the next Ctrl+S");
+            });
+        });
+        if read.is_some() {
+            self.again(rt, wake, read);
+        }
+        if let Some(e) = write {
+            (self.encoding, self.problem) = (e, None);
+            self.focus();
+        }
     }
 }
 
@@ -323,11 +368,17 @@ mod tests {
 
     #[test]
     fn a_file_stays_as_it_was() {
-        for data in [&b""[..], b"a\nb", b"a\r\nb\r\n", b"a\r\nb\n", b"\xef\xbb\xbfa\r\n", b"\r"] {
-            let (text, shape) = decode(data.to_vec()).unwrap();
-            assert_eq!(encode(&text, shape), data);
+        for data in [&b""[..], b"a\nb", b"a\r\nb\r\n", b"a\r\nb\n", b"\xef\xbb\xbfa\r\n", b"\r", b"\xff\xfea\0\r\0\n\0", b"\xcf\xf0\xe8\xe2\xe5\xf2\r\n"] {
+            let d = encoding::decode(data.to_vec(), None);
+            let (text, crlf) = unify(d.text);
+            assert_eq!(encode(&text, crlf, d.encoding.unwrap()).unwrap(), data);
         }
-        assert_eq!(decode(b"a\r\nb\r\n".to_vec()).unwrap(), ("a\nb\n".into(), Shape { bom: false, crlf: true }));
-        assert!(decode(b"\xff\xfe".to_vec()).is_err() && decode(b"a\0b".to_vec()).is_err());
+        assert_eq!(unify("a\r\nb\r\n".into()), ("a\nb\n".into(), true));
+    }
+
+    #[test]
+    fn tells_which_character_does_not_fit() {
+        let e = encoding::decode(b"\xcf\xf0\xe8\xe2\xe5\xf2".to_vec(), None).encoding.unwrap();
+        assert_eq!((encode("a\nb≈", true, e), encode("a\nb≈", false, e)), (Err(3), Err(3)));
     }
 }

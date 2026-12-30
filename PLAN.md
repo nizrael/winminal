@@ -8,7 +8,7 @@ Every step ends with tests and its own commit. The current version is on the
 **Core**
 - [x] SSH sessions, terminal, saved connections, settings
 - [x] Copying files and folders both ways with the clipboard
-- [x] File manager with two panels, viewer and text editor for large files, `sudo` where it is needed
+- [x] File manager with two panels, viewer and text editor for large files in any usual encoding, `sudo` where it is needed
 - [x] Several small files are copied at once
 - [x] Login by password, key, `.ppk`, certificate and agent
 - [x] Import of connections from PuTTY and WinSCP
@@ -57,7 +57,6 @@ Every step ends with tests and its own commit. The current version is on the
 **Files**
 - [ ] Pasting files into the terminal inside `sudo` (the file manager can do it)
 - [ ] Empty folders when downloading through the clipboard
-- [ ] Editing files in other encodings than UTF-8
 
 **Convenience**
 - [ ] Search in the terminal history

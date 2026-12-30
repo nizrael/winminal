@@ -202,70 +202,6 @@ impl Text {
     }
 }
 
-/// Bytes of any file as a text to look at.
-pub struct Decoded {
-    pub text: String,
-    pub name: &'static str,
-    /// Nothing got lost, so it could be edited as well.
-    pub exact: bool,
-}
-
-pub fn decode(mut data: Vec<u8>) -> Decoded {
-    let (utf8, wide) = (data.starts_with(b"\xef\xbb\xbf"), data.starts_with(b"\xff\xfe") || data.starts_with(b"\xfe\xff"));
-    if wide {
-        let little = data[0] == 0xff;
-        let units = data[2..].as_chunks::<2>().0.iter().map(|b| if little { u16::from_le_bytes(*b) } else { u16::from_be_bytes(*b) });
-        return Decoded { text: char::decode_utf16(units).map(|c| c.unwrap_or('\u{fffd}')).collect(), name: "UTF-16", exact: false };
-    }
-    if memchr::memchr(0, &data).is_some() {
-        // Without taking more memory; the readable parts can still be found.
-        data.iter_mut().filter(|b| !matches!(b, b'\n' | b'\t' | b' '..=b'~')).for_each(|b| *b = b'.');
-        return Decoded { text: String::from_utf8(data).unwrap_or_default(), name: "not a text file", exact: false };
-    }
-    if utf8 {
-        data.drain(..3);
-    }
-    match String::from_utf8(data) {
-        Ok(text) => Decoded { text, name: if utf8 { "UTF-8 with BOM" } else { "UTF-8" }, exact: true },
-        Err(e) => {
-            let data = e.into_bytes();
-            // A log with a few broken places, or another encoding?
-            let (mut good, mut bad) = (0, 0);
-            for c in data.utf8_chunks() {
-                good += c.valid().chars().filter(|c| !c.is_ascii()).count();
-                bad += usize::from(!c.invalid().is_empty());
-            }
-            if good >= bad {
-                return Decoded { text: String::from_utf8_lossy(&data).into_owned(), name: "UTF-8 with errors", exact: false };
-            }
-            Decoded { text: ansi(&data), name: if cfg!(windows) { "Windows encoding" } else { "Latin-1" }, exact: false }
-        }
-    }
-}
-
-/// The encoding that old programs use on this computer.
-#[cfg(windows)]
-fn ansi(data: &[u8]) -> String {
-    use windows_sys::Win32::Globalization::{CP_ACP, MultiByteToWideChar};
-    let mut out = String::with_capacity(data.len() * 2);
-    let mut rest = data;
-    while !rest.is_empty() {
-        // In pieces that end with a line, for encodings with two bytes.
-        let n = rest.len().min(1 << 20);
-        let n = if n < rest.len() { memchr::memrchr(b'\n', &rest[..n]).map_or(n, |i| i + 1) } else { n };
-        let mut wide = vec![0u16; n];
-        let len = unsafe { MultiByteToWideChar(CP_ACP, 0, rest.as_ptr(), n as i32, wide.as_mut_ptr(), wide.len() as i32) };
-        out.extend(char::decode_utf16(wide[..len.max(0) as usize].iter().copied()).map(|c| c.unwrap_or('\u{fffd}')));
-        rest = &rest[n..];
-    }
-    out
-}
-
-#[cfg(not(windows))]
-fn ansi(data: &[u8]) -> String {
-    data.iter().map(|b| *b as char).collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -311,16 +247,5 @@ mod tests {
         let t = Text::new("ab  cd_1, e\n".into());
         assert_eq!((t.word(5), t.word(2), t.word(8), t.word(11)), (4..8, 0..2, 4..8, 10..11));
         assert_eq!((t.word_after(0), t.word_after(4), t.word_before(8), t.word_before(4)), (4, 10, 4, 0));
-    }
-
-    #[test]
-    fn any_bytes_become_text() {
-        let d = |b: &[u8]| { let d = decode(b.to_vec()); (d.text, d.exact) };
-        assert_eq!(d("\u{feff}ж".as_bytes()), ("ж".into(), true));
-        assert_eq!(d(b"\xff\xfea\0\x36\x04"), ("aж".into(), false));
-        assert_eq!(d(b"ELF\0\xff\n"), ("ELF..\n".into(), false));
-        assert_eq!(d(b"\xd0\xb6\xd0\xb6 \xff"), ("жж \u{fffd}".into(), false));
-        assert_eq!(d(b"caf\xe9").0.chars().count(), 4);
-        assert_eq!(d(b""), (String::new(), true));
     }
 }

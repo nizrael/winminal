@@ -348,11 +348,11 @@ impl Panels {
             let rect = ui.available_rect_before_wrap();
             pane(ui, rect, x, true);
             let mut inner = ui.new_child(egui::UiBuilder::new().max_rect(rect.shrink2(vec2(12.0, 8.0))));
-            match v.show(&mut inner, &crate::page::Style { theme: x.theme, size: x.font_size }, x.focused) {
+            match v.show(&mut inner, x.rt, &x.session.wake, &crate::page::Style { theme: x.theme, size: x.font_size }, x.focused) {
                 None => {}
                 Some(Done::Close) => self.viewer = None,
-                Some(Done::Edit(line)) => {
-                    self.editor = Some(Editor::open(x.rt, x.session.wake.clone(), v.disk.clone(), v.path.clone(), line));
+                Some(Done::Edit(line, encoding)) => {
+                    self.editor = Some(Editor::open(x.rt, x.session.wake.clone(), v.disk.clone(), v.path.clone(), line, encoding));
                     self.viewer = None;
                     ui.ctx().request_repaint();
                 }
@@ -857,10 +857,10 @@ impl Panels {
                 Some(_) => self.act(ctx, x, Act::Edit),
             },
             Act::View => if let Some(e) = entry.filter(|e| !e.meta.dir) {
-                self.viewer = Some(Viewer::open(x.rt, x.session.wake.clone(), self.disk(side), join(&path, &e.name)));
+                self.viewer = Some(Viewer::open(x.rt, x.session.wake.clone(), self.disk(side), join(&path, &e.name), 0, None));
             },
             Act::Edit => if let Some(e) = entry.filter(|e| !e.meta.dir) {
-                self.editor = Some(Editor::open(x.rt, x.session.wake.clone(), self.disk(side), join(&path, &e.name), 0));
+                self.editor = Some(Editor::open(x.rt, x.session.wake.clone(), self.disk(side), join(&path, &e.name), 0, None));
             },
             Act::Terminal => self.open = false,
             Act::LeaveRoot => {
