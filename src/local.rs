@@ -127,8 +127,13 @@ pub fn open_as_admin(_: &str) -> Result<()> {
     Err("only for Windows".into())
 }
 
+#[cfg(not(windows))]
+pub fn open(_: &str) -> Result<()> {
+    Err("only for Windows".into())
+}
+
 #[cfg(windows)]
-pub use win::{elevated, open_as_admin};
+pub use win::{elevated, open, open_as_admin};
 
 #[cfg(windows)]
 mod win {
@@ -283,22 +288,31 @@ mod win {
     /// Opens another window of this program as administrator, after Windows has
     /// asked the user. Only the name is passed on: the other window finds the
     /// program itself.
-    pub fn open_as_admin(name: &str) -> Result<()> {
+    /// Opens a file with the program Windows has for it.
+    pub fn open(path: &str) -> Result<()> {
+        shell_execute(windows_sys::w!("open"), path.into(), None).map_err(|e| format!("Can't open {path}: {e}").into())
+    }
+
+    fn shell_execute(verb: *const u16, program: std::path::PathBuf, args: Option<String>) -> std::io::Result<()> {
         use windows_sys::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
         use windows_sys::Win32::UI::Shell::ShellExecuteW;
         use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
-        let program = wide(std::env::current_exe()?);
-        let args = wide(format!("{ADMIN} \"{name}\""));
+        let (program, args) = (wide(program), args.map(wide));
         unsafe {
             let com = CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32) >= 0;
-            let r = ShellExecuteW(null_mut(), windows_sys::w!("runas"), program.as_ptr(), args.as_ptr(), null(), SW_SHOWNORMAL) as isize;
+            let r = ShellExecuteW(null_mut(), verb, program.as_ptr(), args.as_ref().map_or(null(), |a| a.as_ptr()), null(), SW_SHOWNORMAL) as isize;
             let e = Error::last_os_error();
             if com {
                 CoUninitialize();
             }
             // Saying no is not an error.
-            if r > 32 || e.raw_os_error() == Some(ERROR_CANCELLED as i32) { Ok(()) } else { Err(format!("Can't open a window as administrator: {e}").into()) }
+            if r > 32 || e.raw_os_error() == Some(ERROR_CANCELLED as i32) { Ok(()) } else { Err(e) }
         }
+    }
+
+    pub fn open_as_admin(name: &str) -> Result<()> {
+        shell_execute(windows_sys::w!("runas"), std::env::current_exe()?, Some(format!("{ADMIN} \"{name}\"")))
+            .map_err(|e| format!("Can't open a window as administrator: {e}").into())
     }
 }
 

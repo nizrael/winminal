@@ -165,6 +165,59 @@ pub fn safe_name(name: &str) -> String {
     s
 }
 
+/// The folder above; None at the top.
+pub fn parent(path: &str) -> Option<String> {
+    if path.is_empty() || path == "/" {
+        return None;
+    }
+    let (dir, _) = split(path);
+    // The computer of a network folder isn't a folder itself.
+    Some(if dir.starts_with(r"\\") && !dir[2..].contains('\\') { String::new() } else { dir })
+}
+
+/// Date and time in the time zone of this computer.
+pub fn local_time(t: i64) -> String {
+    #[cfg(windows)]
+    unsafe {
+        use windows_sys::Win32::{Foundation::FILETIME, System::Time::*};
+        let n = t.saturating_mul(10_000_000).saturating_add(116_444_736_000_000_000).max(0) as u64;
+        let file = FILETIME { dwLowDateTime: n as u32, dwHighDateTime: (n >> 32) as u32 };
+        let (mut utc, mut s) = (std::mem::zeroed(), std::mem::zeroed());
+        if FileTimeToSystemTime(&file, &mut utc) == 0 || SystemTimeToTzSpecificLocalTime(std::ptr::null(), &utc, &mut s) == 0 {
+            return String::new();
+        }
+        format!("{}-{:02}-{:02} {:02}:{:02}", s.wYear, s.wMonth, s.wDay, s.wHour, s.wMinute)
+    }
+    // Development: UTC is enough.
+    #[cfg(not(windows))]
+    {
+        let (days, s) = (t.div_euclid(86400) + 719_468, t.rem_euclid(86400));
+        let era = days.div_euclid(146_097);
+        let doe = days.rem_euclid(146_097);
+        let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+        let mp = (5 * doy + 2) / 153;
+        let (d, m) = (doy - (153 * mp + 2) / 5 + 1, if mp < 10 { mp + 3 } else { mp - 9 });
+        format!("{}-{m:02}-{d:02} {:02}:{:02}", yoe + era * 400 + i64::from(m <= 2), s / 3600, s / 60 % 60)
+    }
+}
+
+/// Like `ls`: "rwxr-xr-x".
+pub fn rights(mode: u32) -> String {
+    (0..9).map(|i| {
+        let special = mode >> (11 - i / 3) & 1 == 1 && i % 3 == 2;
+        let on = mode >> (8 - i) & 1 == 1;
+        match (special, on, i) {
+            (true, true, 8) => 't',
+            (true, false, 8) => 'T',
+            (true, true, _) => 's',
+            (true, false, _) => 'S',
+            (_, true, _) => ['r', 'w', 'x'][i % 3],
+            _ => '-',
+        }
+    }).collect()
+}
+
 impl Disk {
     pub fn is_here(&self) -> bool {
         matches!(self, Self::Here)
@@ -292,9 +345,13 @@ impl Disk {
         }
     }
 
-    pub async fn read(&self, path: &str) -> Result<Vec<u8>> {
+    /// Reads a whole file; it is an error if there is more than `limit`.
+    pub async fn read(&self, path: &str, limit: u64) -> Result<Vec<u8>> {
         let mut out = vec![];
-        self.reader(path).await?.read_to_end(&mut out).await.map_err(|e| here(path, e))?;
+        self.reader(path).await?.take(limit + 1).read_to_end(&mut out).await.map_err(|e| here(path, e))?;
+        if out.len() as u64 > limit {
+            return Err(format!("{path}: the file is too large").into());
+        }
         Ok(out)
     }
 
@@ -348,7 +405,12 @@ fn list_here(dir: String) -> Result<(String, Vec<Entry>)> {
         });
         return Ok((dir, list.collect()));
     }
-    let dir = if dir.is_empty() { "/".into() } else { dir };
+    let dir = match dir.as_str() {
+        "" => "/".into(),
+        d if cfg!(windows) && d.len() == 2 && d.ends_with(':') => format!("{d}\\"),
+        // Also turns "/" around on Windows.
+        d => std::path::absolute(d)?.to_str().ok_or("this name is not valid text")?.to_owned(),
+    };
     let mut out = vec![];
     for e in std::fs::read_dir(&dir).map_err(|e| here(&dir, e))?.flatten() {
         // Names that aren't valid text can't be shown, and so not used.
@@ -680,5 +742,16 @@ mod tests {
         assert_eq!(place("cp -a", "/a/x", "/b/x"), "cp -a -- '/a/x' '/b/'");
         assert_eq!(place("mv -f", "/a/x", "/a/y"), "mv -f -- '/a/x' '/a/y'");
         assert_eq!(place("mv -f", "/a/x", "/x"), "mv -f -- '/a/x' '/'");
+    }
+
+    #[test]
+    fn rights_and_times_are_shown() {
+        assert_eq!([0o755, 0o640, 0o4755, 0o1777, 0o2644].map(rights), ["rwxr-xr-x", "rw-r-----", "rwsr-xr-x", "rwxrwxrwt", "rw-r-Sr--"]);
+        #[cfg(not(windows))]
+        assert_eq!([0, 951_782_400, 1_798_627_080].map(local_time), ["1970-01-01 00:00", "2000-02-29 00:00", "2026-12-30 10:38"]);
+        assert_eq!(parent("/etc").as_deref(), Some("/"));
+        assert_eq!(parent("/"), None);
+        #[cfg(windows)]
+        assert_eq!(["C:\\", "C:\\Users", r"\\nas\films", r"\\nas\films\a"].map(|p| parent(p).unwrap()), ["", "C:\\", "", r"\\nas\films"]);
     }
 }

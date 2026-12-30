@@ -5,7 +5,8 @@ use crate::load;
 use crate::local::{self, Kind, Shell};
 use crate::look::{self, Card, Clicked, Icon, Look, SessionIcon, pal, primary, secondary};
 use crate::master::Vault;
-use crate::session::{Load, Session, Status, Taken, Target};
+use crate::panels::{self, Panels, Surroundings};
+use crate::session::{Cmd, Load, Session, Status, Taken, Target};
 use crate::ssh::{Ask, Profile, Screen};
 use crate::store::{self, Saved, Store};
 use crate::update::{self, State, Updater};
@@ -26,6 +27,8 @@ struct Tab {
     shell: Option<Shell>,
     session: Session,
     view: ViewState,
+    /// The file manager, once it has been opened.
+    files: Option<Panels>,
 }
 
 struct Editor {
@@ -60,6 +63,10 @@ pub struct App {
     quick_port: String,
     editor: Option<Editor>,
     delete: Option<usize>,
+    /// Closing this session, or the window, would lose changes in the editor.
+    unsaved: Option<Option<u64>>,
+    /// The person has agreed to that.
+    leave: bool,
     master: Option<MasterDialog>,
     vault: Vault,
     /// The settings file as this window has read or written it.
@@ -102,7 +109,7 @@ impl App {
         let mut app = Self {
             look,
             rt, store, broken: error.is_some() || admin.is_some(), tabs: vec![], active: None, next_id: 0, quick: String::new(), quick_port: "22".into(),
-            editor: None, delete: None,
+            editor: None, delete: None, unsaved: None, leave: false,
             master: None,
             vault: Vault::default(), on_disk, focused: true, settings: false, import: None, answers: vec![], error, hidden: false, updater, update: false,
             shells: local::find(), elevated: local::elevated(), only_shells: admin.is_some(), errors: mpsc::channel(),
@@ -266,7 +273,7 @@ impl App {
     fn add_tab(&mut self, saved: Saved, shell: Option<Shell>, session: Session) {
         self.next_id += 1;
         self.active = Some(self.next_id);
-        self.tabs.push(Tab { id: self.next_id, saved, shell, session, view: Default::default() });
+        self.tabs.push(Tab { id: self.next_id, saved, shell, session, view: Default::default(), files: None });
     }
 
     fn close(&mut self, id: u64) {
@@ -278,7 +285,10 @@ impl App {
     }
 
     fn dialog_open(&self) -> bool {
-        self.editor.is_some() || self.settings || self.import.is_some() || self.update || self.delete.is_some() || self.master.is_some() || self.active_tab().is_some_and(|t| {
+        self.editor.is_some() || self.settings || self.import.is_some() || self.update || self.delete.is_some() || self.master.is_some() || self.unsaved.is_some() || self.active_tab().is_some_and(|t| {
+            if t.files.as_ref().is_some_and(Panels::dialog_open) {
+                return true;
+            }
             let s = t.session.shared.lock().unwrap();
             !s.asks.is_empty() || !s.replace.is_empty()
         })
@@ -289,7 +299,7 @@ impl App {
     }
 
     fn side_bar(&mut self, ui: &mut egui::Ui) {
-        let mut close = None;
+        let (mut close, mut files) = (None, false);
         ui.spacing_mut().item_spacing.y = 6.0;
         if look::icon_button(ui, Icon::Home, self.active.is_none(), if self.only_shells { "Shells" } else { "Connections" }) {
             self.active = None;
@@ -320,10 +330,12 @@ impl App {
                         state,
                         dot,
                         active: self.active == Some(t.id),
+                        files: t.shell.is_none().then(|| t.files.as_ref().is_some_and(|f| f.open)),
                     };
                     match look::session_icon(ui, &icon) {
                         Clicked::Open => self.active = Some(t.id),
                         Clicked::Close => close = Some(t.id),
+                        Clicked::Files => files = true,
                         Clicked::No => {}
                     }
                 }
@@ -334,8 +346,55 @@ impl App {
         if !self.only_shells && look::icon_button(ui, Icon::Sliders, self.settings, "Settings") {
             self.settings = true;
         }
+        if files {
+            self.toggle_files();
+        }
         if let Some(id) = close {
-            self.close(id);
+            if self.tabs.iter().any(|t| t.id == id && t.files.as_ref().is_some_and(Panels::unsaved)) {
+                self.unsaved = Some(Some(id));
+            } else {
+                self.close(id);
+            }
+        }
+    }
+
+    /// Between the terminal and the files of the visible session.
+    fn toggle_files(&mut self) {
+        let Some(t) = self.tabs.iter_mut().find(|t| Some(t.id) == self.active && t.shell.is_none()) else { return };
+        t.files.get_or_insert_with(|| Panels::new(&t.session)).toggle(&t.session, &self.rt);
+    }
+
+    fn unsaved_dialog(&mut self, ctx: &egui::Context) {
+        let changed = |t: &Tab| t.files.as_ref().is_some_and(Panels::unsaved);
+        if ctx.input(|i| i.viewport().close_requested()) && !self.leave && self.tabs.iter().any(changed) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.unsaved = Some(None);
+        }
+        let Some(what) = self.unsaved else { return };
+        let names: Vec<_> = self.tabs.iter().filter(|t| changed(t) && what.is_none_or(|id| id == t.id)).filter_map(|t| Some(format!("{} on {}", t.files.as_ref()?.editor.as_ref()?.path, t.saved.title()))).collect();
+        let (mut yes, mut no) = (false, names.is_empty());
+        no |= self.look.modal(ctx, "unsaved", "Close without saving?", |ui| {
+            ui.label("These files have changes that are not saved:");
+            for n in &names {
+                ui.label(RichText::new(n).monospace());
+            }
+            ui.add_space(12.0);
+            ui.horizontal(|ui| {
+                yes = ui.add(secondary("Close anyway")).clicked();
+                no |= ui.add(primary("Go back")).clicked();
+            });
+        });
+        if yes {
+            match what {
+                Some(id) => self.close(id),
+                None => {
+                    self.leave = true;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            }
+        }
+        if yes || no {
+            self.unsaved = None;
         }
     }
 
@@ -912,8 +971,10 @@ impl App {
                 let done = p.done.load(Relaxed).min(total);
                 ui.horizontal(|ui| {
                     ui.label(name);
-                    let bar = egui::ProgressBar::new(done as f32 / total.max(1) as f32).desired_width(200.0);
-                    ui.add(bar.text(format!("{} of {}", size(done), size(total))));
+                    if total > 0 {
+                        let bar = egui::ProgressBar::new(done as f32 / total as f32).desired_width(200.0);
+                        ui.add(bar.text(format!("{} of {}", size(done), size(total))));
+                    }
                     if ui.button("Cancel").clicked() {
                         p.cancel.store(true, Relaxed);
                     }
@@ -929,8 +990,22 @@ impl App {
                     hide = ui.small_button("Hide").clicked();
                 });
             }
+            // Good news goes away by itself.
+            if let Some((text, false)) = &s.notice {
+                let (now, id) = (ui.input(|i| i.time), egui::Id::unique("notice"));
+                let (_, since) = ui.data_mut(|d| {
+                    let old = d.get_temp::<(String, f64)>(id).filter(|o| o.0 == *text).unwrap_or((text.clone(), now));
+                    d.insert_temp(id, old.clone());
+                    old
+                });
+                hide |= now - since > 6.0;
+                ui.ctx().request_repaint_after(Duration::from_secs_f64((since + 6.1 - now).max(0.1)));
+            } else {
+                ui.data_mut(|d| d.remove::<(String, f64)>(egui::Id::unique("notice")));
+            }
             if hide {
                 s.notice = None;
+                ui.data_mut(|d| d.remove::<(String, f64)>(egui::Id::unique("notice")));
             }
         }
         if clear_error {
@@ -968,7 +1043,7 @@ impl eframe::App for App {
         if raw.events.iter().any(|e| !matches!(e, egui::Event::WindowFocused(_) | egui::Event::PointerGone)) {
             self.vault.touch();
         }
-        if self.active.is_some() && !self.dialog_open() {
+        if self.active_tab().is_some_and(|t| !t.files.as_ref().is_some_and(|f| f.open)) && !self.dialog_open() {
             return;
         }
         // Text fields expect clipboard events in place of the plain keys.
@@ -1042,9 +1117,25 @@ impl eframe::App for App {
             egui::Panel::bottom("status").frame(f).show_separator_line(false).show(ui, |ui| self.status_bar(ui));
         }
         let focused = !self.dialog_open() && !egui::Popup::is_any_open(&ctx);
+        if focused && self.active.is_some() && panels::pressed(&ctx) {
+            self.toggle_files();
+        }
         egui::CentralPanel::no_frame().frame(egui::Frame::new().inner_margin(gap)).show(ui, |ui| {
             match self.tabs.iter_mut().find(|t| Some(t.id) == self.active) {
                 Some(t) => {
+                    if let Some(f) = t.files.as_mut().filter(|f| f.open) {
+                        let set = &self.store.settings;
+                        let address = t.saved.address();
+                        let x = Surroundings {
+                            session: &t.session, rt: &self.rt, look: &self.look, title: t.saved.title(), address: &address,
+                            theme: set.theme, font_size: set.font_size, transparent: set.transparency as f32 / 100.0, focused,
+                        };
+                        return drop(ui.push_id(t.id, |ui| f.show(ui, &x)));
+                    }
+                    let dropped: Vec<_> = ui.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_owned()).collect());
+                    if !dropped.is_empty() && focused {
+                        t.session.send(Cmd::Upload(dropped));
+                    }
                     let rect = ui.max_rect();
                     ui.push_id(t.id, |ui| view::show(ui, &t.session, &mut t.view, &self.store.settings, focused));
                     look::edge(ui.painter(), rect);
@@ -1059,6 +1150,7 @@ impl eframe::App for App {
         self.update_dialog(&ctx);
         self.question_dialog(&ctx);
         self.master_dialog(&ctx);
+        self.unsaved_dialog(&ctx);
         // A dialog or menu came or went: give or take the keyboard right away.
         if focused != (!self.dialog_open() && !egui::Popup::is_any_open(&ctx)) {
             ctx.request_repaint();

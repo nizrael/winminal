@@ -20,25 +20,25 @@ const fn hex(v: u32) -> Color32 {
 
 /// Colors of the whole window, one set for each of `view::THEMES`.
 pub struct Palette {
-    light: bool,
+    pub light: bool,
     pub accent: Color32,
-    on_accent: Color32,
+    pub on_accent: Color32,
     pub text: Color32,
     pub muted: Color32,
     pub danger: Color32,
     pub ok: Color32,
     pub busy: Color32,
-    glass: Color32,
-    edge: Color32,
+    pub glass: Color32,
+    pub edge: Color32,
     strong_edge: Color32,
-    card: Color32,
-    hover: Color32,
+    pub card: Color32,
+    pub hover: Color32,
     /// The empty part of gauges.
     pub track: Color32,
     /// Behind typed text.
     field: Color32,
-    select: Color32,
-    menu: Color32,
+    pub select: Color32,
+    pub menu: Color32,
     /// The darkest part of the backdrop.
     base: [u8; 3],
     /// Tint of dialogs, laid over what is blurred behind them.
@@ -386,7 +386,7 @@ fn initials(title: &str) -> String {
 }
 
 /// The same server always gets the same color.
-fn hue(title: &str) -> Color32 {
+pub fn hue(title: &str) -> Color32 {
     const HUES: [[u8; 3]; 7] = [
         [0x7c, 0x9c, 0xff], [0x4f, 0xc3, 0xd9], [0x62, 0xcf, 0x9b], [0xe8, 0xb4, 0x5e],
         [0xf0, 0x8a, 0x78], [0xe5, 0x7f, 0xb4], [0xaf, 0x8c, 0xf5],
@@ -507,6 +507,8 @@ pub enum Clicked {
     No,
     Open,
     Close,
+    /// The switch between the terminal and the files.
+    Files,
 }
 
 pub struct SessionIcon<'a> {
@@ -518,11 +520,15 @@ pub struct SessionIcon<'a> {
     pub state: &'a str,
     pub dot: Color32,
     pub active: bool,
+    /// Whether the files are shown in place of the terminal; None if there are none.
+    pub files: Option<bool>,
 }
 
 pub fn session_icon(ui: &mut egui::Ui, s: &SessionIcon<'_>) -> Clicked {
-    let (row, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 66.0), egui::Sense::click());
+    let switch = s.files.filter(|_| s.active);
+    let (row, resp) = ui.allocate_exact_size(vec2(ui.available_width(), if switch.is_some() { 96.0 } else { 66.0 }), egui::Sense::click());
     let tile = Rect::from_center_size(pos2(row.center().x, row.top() + 24.0), vec2(44.0, 44.0));
+    let toggled = switch.is_some_and(|files| terminal_or_files(ui, &resp, pos2(row.center().x, row.top() + 80.0), files));
     let x = Rect::from_center_size(tile.right_top() + vec2(-1.0, 3.0), vec2(18.0, 18.0));
     let close = ui.interact(x, resp.id.with("close"), egui::Sense::click());
     let hovered = resp.hovered() || close.hovered();
@@ -562,17 +568,57 @@ pub fn session_icon(ui: &mut egui::Ui, s: &SessionIcon<'_>) -> Clicked {
     }
     let result = if close.clicked() || resp.middle_clicked() {
         Clicked::Close
+    } else if toggled {
+        Clicked::Files
     } else if resp.clicked() {
         Clicked::Open
     } else {
         Clicked::No
     };
-    beside(&resp, |ui| {
+    if switch.is_none() || ui.rect_contains_pointer(tile) {
+        beside(&resp, |ui| {
         ui.label(RichText::new(s.title).strong());
         ui.label(RichText::new(s.address).color(pal().muted));
         ui.colored_label(s.dot, s.state);
-    });
+        });
+    }
     result
+}
+
+/// Two halves of a small switch below the open session.
+fn terminal_or_files(ui: &egui::Ui, session: &egui::Response, center: Pos2, files: bool) -> bool {
+    let all = Rect::from_center_size(center, vec2(62.0, 26.0));
+    let p = ui.painter();
+    p.rect_filled(all, 9.0, pal().card);
+    p.rect_stroke(all, 9.0, Stroke::new(1.0, pal().edge), StrokeKind::Inside);
+    let mut clicked = false;
+    for (i, hint) in ["Terminal", "Files (Ctrl+Shift+F)"].into_iter().enumerate() {
+        let half = Rect::from_center_size(center + vec2(if i == 0 { -15.5 } else { 15.5 }, 0.0), vec2(31.0, 26.0));
+        let r = ui.interact(half, session.id.with(hint), egui::Sense::click());
+        let on = files == (i == 1);
+        if on {
+            p.rect_filled(half.shrink(2.0), 7.0, pal().accent);
+        } else if r.hovered() {
+            p.rect_filled(half.shrink(2.0), 7.0, pal().hover);
+        }
+        let line = Stroke::new(1.6, if on { pal().on_accent } else { pal().text });
+        if i == 0 { prompt(p, half.center(), line) } else { folder(p, half.center(), line) }
+        clicked |= r.clicked() && !on;
+        beside(&r, |ui| drop(ui.label(hint)));
+    }
+    clicked
+}
+
+/// `>_`
+pub fn prompt(p: &egui::Painter, c: Pos2, line: Stroke) {
+    p.line(vec![c + vec2(-6.0, -4.0), c + vec2(-2.0, 0.0), c + vec2(-6.0, 4.0)], line);
+    p.line_segment([c + vec2(0.0, 4.0), c + vec2(6.0, 4.0)], line);
+}
+
+/// The outline of a folder.
+pub fn folder(p: &egui::Painter, c: Pos2, line: Stroke) {
+    let at = |x: f32, y: f32| c + vec2(x, y);
+    p.add(Shape::closed_line(vec![at(-6.5, -5.0), at(-2.0, -5.0), at(-0.5, -3.0), at(6.5, -3.0), at(6.5, 5.0), at(-6.5, 5.0)], line));
 }
 
 fn cross(p: &egui::Painter, c: Pos2, color: Color32) {

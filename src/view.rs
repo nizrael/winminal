@@ -26,6 +26,12 @@ pub struct Theme {
     opacity: f32,
 }
 
+impl Theme {
+    pub fn opacity(&self) -> f32 {
+        self.opacity
+    }
+}
+
 pub const THEMES: [Theme; 3] = [
     Theme {
         name: "Dark",
@@ -67,7 +73,7 @@ pub fn background(theme: usize) -> Color32 {
     rgb(THEMES[theme].bg)
 }
 
-fn palette(theme: usize, i: usize) -> Color32 {
+pub fn palette(theme: usize, i: usize) -> Color32 {
     let t = &THEMES[theme];
     match i {
         0..16 => rgb(t.ansi[i]),

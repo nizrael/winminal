@@ -199,7 +199,7 @@ async fn with_sudo(user: &str) {
     s.command(&d, &format!("chmod 640 {d}/conf; chgrp daemon {d}/conf; ln -s conf {d}/link")).await.unwrap();
     let big = vec![b'x'; 300_000];
     server.write(&format!("{d}/link"), &big).await.unwrap();
-    assert!(server.read(&format!("{d}/conf")).await.unwrap() == big);
+    assert!(server.read(&format!("{d}/conf"), 1 << 20).await.unwrap() == big);
     let look = c.exec(&format!("stat -c '%U %G %a %F' {d}/conf {d}/link; stat -c %U {home}/mine")).await.unwrap();
     assert_eq!(look, format!("root daemon 640 regular file\nroot root 777 symbolic link\n{user}\n"));
     // A file of root in a folder of one's own doesn't change its owner either.
@@ -342,7 +342,7 @@ async fn key_login(name: &str, secret: Option<&'static str>) {
     let dir = temp(name);
     let (_c, _, disk) = files(name, "test", accept()).await;
     for f in [name.to_owned(), format!("{name}-cert.pub")] {
-        if let Ok(b) = disk.read(&format!("/keys/{f}")).await {
+        if let Ok(b) = disk.read(&format!("/keys/{f}"), 1 << 20).await {
             std::fs::write(dir.join(f), b).unwrap();
         }
     }

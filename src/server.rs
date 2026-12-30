@@ -241,7 +241,8 @@ impl Server {
     }
 
     /// Runs a command of the server, and as root if the rights aren't enough.
-    pub async fn command(self: &Arc<Self>, path: &str, command: &str) -> Result<()> {
+    /// Returns what it has written.
+    pub async fn command(self: &Arc<Self>, path: &str, command: &str) -> Result<String> {
         let conn = self.connection()?;
         let mut ch = conn.handle.channel_open_session().await?;
         ch.exec(true, format!("exec env LC_ALL=C sh -c {}", quote(&format!("{{ {command}; }} 2>&1")))).await?;
@@ -255,7 +256,7 @@ impl Server {
         }
         let mut text = String::from_utf8_lossy(&out).into_owned();
         if code == Some(0) {
-            return Ok(());
+            return Ok(text);
         }
         if ["Permission denied", "Operation not permitted", "must be superuser"].iter().any(|w| text.contains(w)) {
             self.root(path).await?;
@@ -284,7 +285,7 @@ impl Server {
             };
             r.used = Instant::now();
             if code == "0" {
-                return Ok(());
+                return Ok(text);
             }
         }
         let why = text.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("the command has failed");
