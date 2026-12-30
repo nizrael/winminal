@@ -11,6 +11,8 @@ the place of the terminal.
 
 ![A session on a server, with its load below the terminal](docs/terminal.png)
 
+![The file manager in place of the terminal: this computer on the left, the server on the right](docs/files.png)
+
 | Start page | Light theme |
 |---|---|
 | ![Saved connections and shells of this computer](docs/connections.png) | ![The same session in the light theme](docs/light.png) |
@@ -146,6 +148,7 @@ scripts/test.sh --screen /tmp/shots # also takes screenshots of the window
 | `src/server.rs` | access to files over SFTP, as oneself and through `sudo` |
 | `src/panels.rs` | the file manager |
 | `src/editor.rs`, `src/syntax.rs` | the text editor and its colors |
+| `src/viewer.rs`, `src/page.rs`, `src/text.rs`, `src/search.rs` | the viewer for large files |
 | `src/clip.rs` | clipboard, files for Explorer |
 | `src/session.rs` | background work of one session |
 | `src/local.rs` | PowerShell and other shells of this computer |
