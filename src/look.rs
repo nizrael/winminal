@@ -107,6 +107,8 @@ pub struct Look {
 impl Look {
     pub fn new(cc: &eframe::CreationContext<'_>, theme: usize) -> Self {
         fonts(&cc.egui_ctx);
+        // Ctrl+Q belongs to the programs in the terminal.
+        cc.egui_ctx.options_mut(|o| o.quit_shortcuts.clear());
         apply(&cc.egui_ctx, theme);
         Self {
             backdrop: cc.egui_ctx.load_texture("backdrop", backdrop(), egui::TextureOptions::LINEAR),

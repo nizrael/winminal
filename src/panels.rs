@@ -597,7 +597,7 @@ impl Panels {
         let s = &self.sides[side];
         let entry = s.entry(s.cursor);
         let some = !s.chosen().is_empty();
-        let single = s.marked.len() < 2 && some;
+        let single = s.marked.len() < 2 && entry.is_some();
         let (dir, server) = (entry.is_some_and(|e| e.meta.dir), !s.here);
         let can_paste = pasteable().is_some();
         let other = self.sides[1 - side].path.clone();
@@ -626,7 +626,7 @@ impl Panels {
                 *act = Some(a);
             }
         };
-        item(single, "Rename…", "F2", Act::Rename);
+        item(single && some, "Rename…", "F2", Act::Rename);
         item(some, "Delete…", "F8", Act::Delete);
         if server {
             item(some, "Owner and rights…", "Ctrl+P", Act::Rights);
@@ -1177,7 +1177,11 @@ impl Side {
     }
 
     /// Full paths of what is marked, otherwise of what the cursor is on.
+    /// Never a whole drive: those can only be opened.
     fn chosen(&self) -> Vec<String> {
+        if self.path.is_empty() {
+            return vec![];
+        }
         let marked: Vec<_> = self.list.iter().map(|i| &self.all[*i].name).filter(|n| self.marked.contains(*n)).map(|n| join(&self.path, n)).collect();
         if marked.is_empty() { self.name_at(self.cursor).map(|n| join(&self.path, &n)).into_iter().collect() } else { marked }
     }
@@ -1371,6 +1375,15 @@ mod tests {
         s.marked.clear();
         s.move_by(100, false);
         assert_eq!(s.chosen(), ["/srv/c"]);
+    }
+
+    #[test]
+    fn drives_are_only_opened() {
+        let mut s = side(&[("C:\\", true, 0)]);
+        s.path.clear();
+        assert_eq!((s.rows(), s.name_at(0).as_deref(), s.chosen().len()), (1, Some("C:\\"), 0));
+        s.toggle(0);
+        assert!(s.chosen().is_empty());
     }
 
     #[test]

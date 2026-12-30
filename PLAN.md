@@ -8,6 +8,8 @@ Every step ends with tests and its own commit. The current version is on the
 **Core**
 - [x] SSH sessions, terminal, saved connections, settings
 - [x] Copying files and folders both ways with the clipboard
+- [x] File manager with two panels, text editor, `sudo` where it is needed
+- [x] Several small files are copied at once
 - [x] Login by password, key, `.ppk`, certificate and agent
 - [x] Import of connections from PuTTY and WinSCP
 - [x] Compression of the traffic
@@ -40,6 +42,7 @@ Every step ends with tests and its own commit. The current version is on the
 
 - [ ] OpenSSH agent and Pageant
 - [ ] WSL
+- [ ] File manager: recycle bin, dragging from Explorer, pasting into Explorer
 - [ ] Own title bar: layouts at the maximize button, moving between screens
 - [ ] Sessions after Windows has restarted the computer for an update
 
@@ -52,9 +55,9 @@ Every step ends with tests and its own commit. The current version is on the
 - [ ] SSH keys that are made in the TPM and can't be copied
 
 **Files**
-- [ ] Faster copying of many small files
-- [ ] Pasting files inside `sudo`
-- [ ] Empty folders when downloading
+- [ ] Pasting files into the terminal inside `sudo` (the file manager can do it)
+- [ ] Empty folders when downloading through the clipboard
+- [ ] Editing files in other encodings than UTF-8, and larger ones
 
 **Convenience**
 - [ ] Search in the terminal history
