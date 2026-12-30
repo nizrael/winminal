@@ -1,5 +1,6 @@
 //! File manager with two panels, in place of the terminal of a session.
 use crate::editor::Editor;
+use crate::viewer::{Done, Viewer};
 use crate::files::{self, Disk, Entry, Progress, join, local_time, parent, rights, split};
 use crate::look::{self, Look, pal, primary, secondary};
 use crate::server::{Server, quote};
@@ -117,6 +118,7 @@ pub struct Panels {
     dialog: Option<Dialog>,
     focus_dialog: bool,
     pub editor: Option<Editor>,
+    viewer: Option<Viewer>,
     events: Arc<Mutex<Vec<Event>>>,
     number: [u64; 2],
     /// Letters typed to find a name, and when the last one was.
@@ -152,6 +154,7 @@ impl Panels {
             dialog: None,
             focus_dialog: false,
             editor: None,
+            viewer: None,
             events: Default::default(),
             number: [0; 2],
             search: Default::default(),
@@ -341,6 +344,19 @@ impl Panels {
                 e.close(ui.ctx());
                 self.editor = None;
                 (0..2).for_each(|i| self.load(i, x.session, x.rt, None));
+            }
+        } else if let Some(v) = &mut self.viewer {
+            let rect = ui.available_rect_before_wrap();
+            pane(ui, rect, x, true);
+            let mut inner = ui.new_child(egui::UiBuilder::new().max_rect(rect.shrink2(vec2(12.0, 8.0))));
+            match v.show(&mut inner, &crate::page::Style { theme: x.theme, size: x.font_size }, x.focused) {
+                None => {}
+                Some(Done::Close) => self.viewer = None,
+                Some(Done::Edit(line)) => {
+                    self.editor = Some(Editor::open(x.rt, x.session.wake.clone(), v.disk.clone(), v.path.clone(), line));
+                    self.viewer = None;
+                    ui.ctx().request_repaint();
+                }
             }
         } else {
             let all = ui.available_rect_before_wrap();
@@ -810,7 +826,6 @@ impl Panels {
     }
 
     fn act(&mut self, ctx: &egui::Context, x: &Surroundings<'_>, a: Act) {
-        let view = a == Act::View;
         let side = self.active;
         let chosen = self.sides[side].chosen();
         let entry = self.sides[side].entry(self.sides[side].cursor).cloned();
@@ -842,8 +857,11 @@ impl Panels {
                 }
                 Some(_) => self.act(ctx, x, Act::Edit),
             },
-            Act::View | Act::Edit => if let Some(e) = entry.filter(|e| !e.meta.dir) {
-                self.editor = Some(Editor::open(x.rt, x.session.wake.clone(), self.disk(side), join(&path, &e.name), view));
+            Act::View => if let Some(e) = entry.filter(|e| !e.meta.dir) {
+                self.viewer = Some(Viewer::open(x.rt, x.session.wake.clone(), self.disk(side), join(&path, &e.name)));
+            },
+            Act::Edit => if let Some(e) = entry.filter(|e| !e.meta.dir) {
+                self.editor = Some(Editor::open(x.rt, x.session.wake.clone(), self.disk(side), join(&path, &e.name), 0));
             },
             Act::Terminal => self.open = false,
             Act::LeaveRoot => {

@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 
 /// Larger files are for other programs: each character on the screen takes
 /// some 200 bytes, also those that are out of view.
-const LIMIT: u64 = 1 << 20;
+pub const LIMIT: u64 = 1 << 20;
 
 /// How the bytes of a file and the text in the editor belong together.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -75,15 +75,13 @@ pub struct Editor {
     /// The text on the screen; made again only when something changes.
     galley: Option<(Arc<Galley>, f32, usize)>,
     wrap: bool,
-    /// Only looking: nothing can be changed.
-    view: bool,
     find: Option<Find>,
     /// Characters to select and show.
     go: Option<Range<usize>>,
     focus: bool,
     cursor: usize,
-    /// Characters that were visible last.
-    seen: Range<usize>,
+    /// The line to begin with.
+    line: usize,
 }
 
 #[derive(Default)]
@@ -122,7 +120,7 @@ fn byte(text: &str, char: usize) -> usize {
 }
 
 impl Editor {
-    pub fn open(rt: &tokio::runtime::Handle, wake: Wake, disk: Disk, path: String, view: bool) -> Self {
+    pub fn open(rt: &tokio::runtime::Handle, wake: Wake, disk: Disk, path: String, line: usize) -> Self {
         let events: Arc<Mutex<Vec<Event>>> = Default::default();
         let (d, p, e) = (disk.clone(), path.clone(), events.clone());
         rt.spawn(async move {
@@ -131,7 +129,7 @@ impl Editor {
                     None => return Err("there is no such file".into()),
                     Some(m) if m.dir => return Err("this is a folder".into()),
                     Some(m) if !m.file => return Err("this is not a normal file".into()),
-                    Some(m) if m.size > LIMIT => return Err(format!("the file is too large to show ({:.1} MB, up to 1 MB is possible)", m.size as f64 / 1_048_576.0).into()),
+                    Some(m) if m.size > LIMIT => return Err(format!("the file is too large for the editor ({:.1} MB, up to 1 MB is possible). F3 can show it", m.size as f64 / 1_048_576.0).into()),
                     Some(_) => {}
                 }
                 d.read(&p, LIMIT).await
@@ -142,7 +140,7 @@ impl Editor {
         });
         Self {
             disk, path, data: vec![], saved: String::new(), text: String::new(), shape: Shape::default(), language: Language::default(), tab: "    ".into(),
-            ready: false, busy: false, leaving: false, problem: None, ask: None, events, galley: None, wrap: false, view, find: None, go: None, focus: true, cursor: 0, seen: 0..0,
+            ready: false, busy: false, leaving: false, problem: None, ask: None, events, galley: None, wrap: false, find: None, go: None, focus: true, cursor: 0, line,
         }
     }
 
@@ -208,6 +206,10 @@ impl Editor {
                         state.cursor.set_char_range(Some(CCursorRange::one(CCursor::new(0))));
                         state.store(ctx, self.id());
                         self.focus = true;
+                        if self.line > 0 {
+                            let at = self.text.split_inclusive('\n').take(self.line).map(|l| l.chars().count()).sum();
+                            self.go = Some(at..at);
+                        }
                     }
                 },
                 Event::Saved(data) => {
@@ -230,16 +232,10 @@ impl Editor {
         if self.leaving && !self.busy && !self.changed() {
             return true;
         }
-        let (mut save, mut leave, mut edit) = (false, false, false);
+        let (mut save, mut leave) = (false, false);
         if keys && self.ask.is_none() {
             ui.input_mut(|i| {
-                if self.view {
-                    edit = i.consume_key(Modifiers::NONE, Key::F4);
-                    // With the search open F3 goes to the next place.
-                    leave = self.find.is_none() && i.consume_key(Modifiers::NONE, Key::F3);
-                } else {
-                    save = i.consume_key(Modifiers::CTRL, Key::S) || i.consume_key(Modifiers::NONE, Key::F2);
-                }
+                save = i.consume_key(Modifiers::CTRL, Key::S) || i.consume_key(Modifiers::NONE, Key::F2);
                 if i.consume_key(Modifiers::CTRL, Key::F) || i.consume_key(Modifiers::NONE, Key::F7) || i.consume_key(Modifiers::CTRL, Key::H) {
                     self.find.get_or_insert_default().focus = true;
                 }
@@ -257,20 +253,14 @@ impl Editor {
             ui.set_min_height(30.0);
             let (_, name) = crate::files::split(&self.path);
             ui.label(RichText::new(name).size(16.0).strong()).on_hover_text(&self.path);
-            if self.view {
-                ui.label(RichText::new("view only").color(pal().muted));
-            } else if self.changed() {
+            if self.changed() {
                 ui.label(RichText::new("changed").color(pal().busy));
             } else if self.busy {
                 ui.label(RichText::new("saving…").color(pal().muted));
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 leave |= ui.button("Close").on_hover_text("Esc").clicked();
-                if self.view {
-                    edit |= ui.add_enabled(self.ready, egui::Button::new("Edit")).on_hover_text("F4").clicked();
-                } else {
-                    save |= ui.add_enabled(self.changed() && !self.busy, egui::Button::new("Save")).on_hover_text("Ctrl+S").clicked();
-                }
+                save |= ui.add_enabled(self.changed() && !self.busy, egui::Button::new("Save")).on_hover_text("Ctrl+S").clicked();
                 if ui.add_enabled(self.ready, egui::Button::new("Find")).on_hover_text("Ctrl+F").clicked() {
                     self.find.get_or_insert_default().focus = true;
                 }
@@ -284,15 +274,6 @@ impl Editor {
                 });
             });
         });
-        if edit && self.ready {
-            (self.view, self.focus) = (false, true);
-            // Go on with what is on the screen, not where the unseen cursor is.
-            if !self.seen.contains(&self.cursor) {
-                let mut state = TextEditState::load(&ctx, self.id()).unwrap_or_default();
-                state.cursor.set_char_range(Some(CCursorRange::one(CCursor::new(self.seen.start))));
-                state.store(&ctx, self.id());
-            }
-        }
         if let Some(p) = &self.problem {
             ui.colored_label(pal().danger, p);
         }
@@ -361,7 +342,7 @@ impl Editor {
             Some(Ask::Conflict) if other => self.save(rt, wake.clone(), true),
             Some(Ask::Conflict) if yes => {
                 self.close(ctx);
-                *self = Self { wrap: self.wrap, ..Self::open(rt, wake.clone(), self.disk.clone(), self.path.clone(), self.view) };
+                *self = Self { wrap: self.wrap, ..Self::open(rt, wake.clone(), self.disk.clone(), self.path.clone(), 0) };
             }
             _ => self.leaving = false,
         }
@@ -391,11 +372,9 @@ impl Editor {
                 step = 1;
             }
             ui.checkbox(&mut f.case, "Aa").on_hover_text("Upper and lower case matter");
-            if !self.view {
-                ui.add(field(&mut f.with, "Replace with"));
-                one = ui.button("Replace").clicked();
-                all = ui.button("All").on_hover_text("Replace everywhere").clicked();
-            }
+            ui.add(field(&mut f.with, "Replace with"));
+            one = ui.button("Replace").clicked();
+            all = ui.button("All").on_hover_text("Replace everywhere").clicked();
             close = ui.button("×").clicked();
             let of = (f.what.clone(), f.case, print(&self.text));
             if f.of != of {
@@ -466,8 +445,7 @@ impl Editor {
         if std::mem::take(&mut self.focus) {
             ctx.memory_mut(|m| m.request_focus(id));
         }
-        let focused = keys && ctx.memory(|m| m.has_focus(id));
-        if focused && !self.view {
+        if keys && ctx.memory(|m| m.has_focus(id)) {
             self.indenting(ui);
         }
         let area = egui::Rect::from_min_max(ui.cursor().min, pos2(ui.max_rect().right(), bottom));
@@ -476,17 +454,13 @@ impl Editor {
         let digit = ui.painter().layout_no_wrap("0".into(), font.clone(), Color32::WHITE).size().x;
         let gutter = digit * lines.to_string().len().max(3) as f32 + 18.0;
         let muted = view::palette(theme, 8);
-        let step = if focused && self.view { scrolling(ui, ui.fonts_mut(|f| f.row_height(&font)), area.height()) } else { egui::Vec2::ZERO };
         let mut inner = ui.new_child(egui::UiBuilder::new().max_rect(area));
         let scroll = if self.wrap { egui::ScrollArea::vertical() } else { egui::ScrollArea::both() };
         let hits: &[Range<usize>] = self.find.as_ref().map_or(&[], |f| &f.hits);
-        let (cache, visible) = (&mut self.galley, &mut self.seen);
+        let cache = &mut self.galley;
         let language = &self.language;
-        let (text, go, cursor, wrap, view) = (&mut self.text, &mut self.go, &mut self.cursor, self.wrap, self.view);
+        let (text, go, cursor, wrap) = (&mut self.text, &mut self.go, &mut self.cursor, self.wrap);
         scroll.id_salt(id).auto_shrink(false).show(&mut inner, |ui| {
-            if step != egui::Vec2::ZERO {
-                ui.scroll_with_delta_animation(step, egui::style::ScrollAnimation::none());
-            }
             let mut layouter = |ui: &egui::Ui, buf: &dyn egui::TextBuffer, width: f32| {
                 let width = if wrap { width } else { f32::INFINITY };
                 match cache {
@@ -502,9 +476,7 @@ impl Editor {
             let out = ui.horizontal_top(|ui| {
                 ui.spacing_mut().item_spacing.x = 0.0;
                 ui.add_space(gutter);
-                let mut fixed = text.as_str();
-                let edit = if view { egui::TextEdit::multiline(&mut fixed) } else { egui::TextEdit::multiline(text) };
-                edit.id(id).frame(egui::Frame::NONE).margin(Margin::symmetric(4, 4)).lock_focus(true)
+                egui::TextEdit::multiline(text).id(id).frame(egui::Frame::NONE).margin(Margin::symmetric(4, 4)).lock_focus(true)
                     .desired_width(if wrap { ui.available_width() - 10.0 } else { f32::INFINITY })
                     .min_size(vec2(0.0, area.height())).layouter(&mut layouter).show(ui)
             }).inner;
@@ -519,7 +491,6 @@ impl Editor {
             // What was found, only as far as it is visible.
             let at = |p: egui::Pos2| usize::from(out.galley.cursor_from_pos(p - out.galley_pos).index);
             let seen = at(clip.min)..=at(pos2(clip.right().max(out.galley_pos.x + out.galley.size().x), clip.bottom()));
-            *visible = at(clip.min + vec2(0.0, 0.5 * size))..*seen.end() + 1;
             for h in hits.iter().filter(|h| h.end >= *seen.start() && h.start <= *seen.end()) {
                 let (a, b) = (place(h.start), place(h.end));
                 let mark = egui::Rect::from_min_max(a.min, if a.min.y == b.min.y { b.max } else { pos2(clip.right(), a.max.y) });
@@ -568,37 +539,12 @@ impl Editor {
     }
 
     fn foot(&self, ui: &mut egui::Ui) {
-        let ends = if self.shape.crlf { "Windows line ends" } else { "Unix line ends" };
         let before = &self.text[..byte(&self.text, self.cursor)];
         let line = before.matches('\n').count() + 1;
         let column = before.rsplit('\n').next().map_or(0, |l| l.chars().count()) + 1;
-        // The cursor is not to be seen when only looking.
-        let place = if self.view { format!("{} lines", self.text.lines().count()) } else { format!("Line {line}, column {column}") };
-        ui.label(RichText::new(format!("{place}   ·   {ends}   ·   UTF-8{}", if self.shape.bom { " with BOM" } else { "" })).color(pal().muted).size(12.0));
+        let ends = if self.shape.crlf { "Windows line ends" } else { "Unix line ends" };
+        ui.label(RichText::new(format!("Line {line}, column {column}   ·   {ends}   ·   UTF-8{}", if self.shape.bom { " with BOM" } else { "" })).color(pal().muted).size(12.0));
     }
-}
-
-/// How far the keys move a text that is only looked at.
-fn scrolling(ui: &egui::Ui, row: f32, height: f32) -> egui::Vec2 {
-    let page = (height - 2.0 * row).max(row);
-    let all = 1e9;
-    let moves = [
-        (Modifiers::NONE, Key::ArrowUp, vec2(0.0, row)), (Modifiers::NONE, Key::ArrowDown, vec2(0.0, -row)),
-        (Modifiers::NONE, Key::ArrowLeft, vec2(4.0 * row, 0.0)), (Modifiers::NONE, Key::ArrowRight, vec2(-4.0 * row, 0.0)),
-        (Modifiers::NONE, Key::PageUp, vec2(0.0, page)), (Modifiers::NONE, Key::PageDown, vec2(0.0, -page)), (Modifiers::NONE, Key::Space, vec2(0.0, -page)),
-        (Modifiers::NONE, Key::Home, vec2(all, all)), (Modifiers::NONE, Key::End, vec2(all, -all)),
-        (Modifiers::CTRL, Key::Home, vec2(all, all)), (Modifiers::CTRL, Key::End, vec2(all, -all)),
-    ];
-    ui.input_mut(|i| {
-        // Typing changes nothing, but would jump to the unseen cursor.
-        i.events.retain(|e| !matches!(e, egui::Event::Text(_) | egui::Event::Paste(_) | egui::Event::Cut | egui::Event::Ime(_)
-            | egui::Event::Key { key: Key::Enter | Key::Tab | Key::Backspace | Key::Delete | Key::Z | Key::Y, .. }));
-        // With Shift the keys select, as in the editor.
-        if i.modifiers.shift {
-            return egui::Vec2::ZERO;
-        }
-        moves.into_iter().fold(egui::Vec2::ZERO, |sum, (m, k, by)| sum + by * i.count_and_consume_key(m, k) as f32)
-    })
 }
 
 /// A cheap way to notice that a text is another one.

@@ -66,8 +66,29 @@ pub fn language(name: &str, text: &str) -> Language {
     }
 }
 
+/// What is still open where a line begins.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum State {
+    #[default]
+    Normal,
+    Comment,
+    Text(u8),
+}
+
+impl Language {
+    /// Whether what a line looks like can depend on the ones above.
+    pub fn goes_on(&self) -> bool {
+        self.block.is_some() || self.long_text || self.quotes.contains('`')
+    }
+}
+
 /// Splits the text into pieces: where each one ends, and what it is.
 pub fn highlight(text: &str, l: &Language) -> Vec<(usize, Kind)> {
+    pieces(text, l, State::Normal).0
+}
+
+/// The same for a part of a text, usually one line.
+pub fn pieces(text: &str, l: &Language, state: State) -> (Vec<(usize, Kind)>, State) {
     let b = text.as_bytes();
     let mut out: Vec<(usize, Kind)> = vec![];
     let mut push = |end: usize, k: Kind| match out.last_mut() {
@@ -76,7 +97,36 @@ pub fn highlight(text: &str, l: &Language) -> Vec<(usize, Kind)> {
     };
     let line_end = |i: usize| text[i..].find('\n').map_or(b.len(), |n| i + n);
     let word = |c: u8| c.is_ascii_alphanumeric() || c == b'_' || c >= 0x80;
+    // Where a text in quotes ends, and whether that is its real end.
+    let quoted = |mut e: usize, c: u8| {
+        while e < b.len() && b[e] != c && (b[e] != b'\n' || l.long_text || c == b'`') {
+            e += if b[e] == b'\\' && c != b'\'' { 2 } else { 1 };
+        }
+        let open = e >= b.len() && (l.long_text || c == b'`');
+        // Never inside a character of several bytes.
+        let mut e = (e + 1).min(b.len());
+        while !text.is_char_boundary(e) {
+            e += 1;
+        }
+        if e > 0 && b[e - 1] == b'\n' {
+            e -= 1;
+        }
+        (e, if open { State::Text(c) } else { State::Normal })
+    };
+    let comment = |from: usize, close: &str| text[from..].find(close).map_or((b.len(), State::Comment), |n| (from + n + close.len(), State::Normal));
     let mut i = 0;
+    let mut end = State::Normal;
+    match (state, l.block) {
+        (State::Comment, Some((_, close))) => {
+            (i, end) = comment(0, close);
+            push(i, Kind::Comment);
+        }
+        (State::Text(c), _) => {
+            (i, end) = quoted(0, c);
+            push(i, Kind::Text);
+        }
+        _ => {}
+    }
     // Only blanks so far, and the first word of the line is still to come.
     let mut start = true;
     let mut can_be_key = true;
@@ -92,7 +142,7 @@ pub fn highlight(text: &str, l: &Language) -> Vec<(usize, Kind)> {
         if let Some((open, close)) = l.block
             && b[i..].starts_with(open.as_bytes())
         {
-            i = text[i + open.len()..].find(close).map_or(b.len(), |n| i + open.len() + n + close.len());
+            (i, end) = comment(i + open.len(), close);
             push(i, Kind::Comment);
             continue;
         }
@@ -116,18 +166,8 @@ pub fn highlight(text: &str, l: &Language) -> Vec<(usize, Kind)> {
         let first = std::mem::replace(&mut start, false);
         // A quote inside a word is an apostrophe.
         if l.quotes.as_bytes().contains(&c) && !(c == b'\'' && word(before)) {
-            let mut e = i + 1;
-            while e < b.len() && b[e] != c && (b[e] != b'\n' || l.long_text || c == b'`') {
-                e += if b[e] == b'\\' && c != b'\'' { 2 } else { 1 };
-            }
-            // Never inside a character of several bytes.
-            let mut e = (e + 1).min(b.len());
-            while !text.is_char_boundary(e) {
-                e += 1;
-            }
-            if b[e - 1] == b'\n' {
-                e -= 1;
-            }
+            let (e, open) = quoted(i + 1, c);
+            end = open;
             let key = l.keys && can_be_key && text[e..].trim_start_matches(' ').starts_with(':');
             i = e.max(i + 1);
             push(i, if key { Kind::Key } else { Kind::Text });
@@ -179,7 +219,7 @@ pub fn highlight(text: &str, l: &Language) -> Vec<(usize, Kind)> {
         i += 1;
         push(i, Kind::Plain);
     }
-    out
+    (out, end)
 }
 
 #[cfg(test)]
@@ -199,6 +239,23 @@ mod tests {
         assert_eq!(parts("a.json", "{\"a\": \"b\", \"c\": null}"), [("\"a\"", Key), ("\"b\"", Text), ("\"c\"", Key), ("null", Word)]);
         assert_eq!(parts("run", "#!/bin/bash\nif [ $# ]; then echo \"$x\"; fi"), [("#!/bin/bash", Comment), ("if", Word), ("$", Mark), ("then", Word), ("echo", Word), ("\"$x\"", Text), ("fi", Word)]);
         assert_eq!(parts("a.c", "int x; /* a\nb */ // c"), [("int", Word), ("/* a\nb */", Comment), ("// c", Comment)]);
+    }
+
+    #[test]
+    fn line_by_line_is_the_same() {
+        for (name, text) in [("a.c", "int x; /* a\nint b\n*/ int c; // d\nint e"), ("a.sh", "echo \"a\nif b\\\n\" if 'c\n' then"), ("a.js", "let a = `b\nif` + \"c\nif"), ("a.conf", "a = \"b\nc = d")] {
+            let l = language(name, text);
+            let whole = highlight(text, &l);
+            let kind = |at: usize, p: &[(usize, Kind)]| p.iter().find(|p| p.0 > at).map(|p| p.1);
+            let (mut state, mut from) = (State::Normal, 0);
+            for line in text.split('\n') {
+                let (p, next) = pieces(line, &l, state);
+                for i in 0..line.len() {
+                    assert_eq!(kind(i, &p), kind(from + i, &whole), "{name} {line:?} {i}");
+                }
+                (state, from) = (next, from + line.len() + 1);
+            }
+        }
     }
 
     #[test]

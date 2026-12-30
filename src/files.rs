@@ -373,7 +373,7 @@ impl Disk {
         }
     }
 
-    async fn reader(&self, path: &str) -> Result<Box<dyn AsyncRead + Send + Unpin>> {
+    pub async fn reader(&self, path: &str) -> Result<Box<dyn AsyncRead + Send + Unpin>> {
         Ok(match self {
             Self::Here => Box::new(tokio::fs::File::open(path).await.map_err(|e| here(path, e))?),
             Self::Server(s) => Box::new(s.open(path).await?),

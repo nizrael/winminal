@@ -97,6 +97,11 @@ pub fn palette_rgb(theme: usize, i: usize) -> Rgb {
     Rgb { r: c.r(), g: c.g(), b: c.b() }
 }
 
+/// Behind selected text.
+pub fn selection(theme: usize) -> Color32 {
+    rgb(THEMES[theme].select)
+}
+
 /// WCAG contrast ratio, from 1 (same) to 21 (black on white).
 pub fn contrast(a: Color32, b: Color32) -> f32 {
     let lum = |c: Color32| {

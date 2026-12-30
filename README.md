@@ -34,7 +34,8 @@ installs them only when you ask. The digital signature of every update is checke
   or `Ctrl+Shift+F`. It begins in the folder of the terminal. Each panel shows this computer or the server.
 - Copying, moving, renaming, deleting, owner and rights, with the usual keys, the right mouse button, the clipboard
   (also between two servers) or by dragging to the other panel. Files can be dragged in from Explorer.
-- A viewer and a text editor with colors for common formats, search and replace. Line ends, owner and rights of a file stay as they are,
+- A viewer for files up to 100 MB (logs, other encodings, even binary files). It needs little more memory than the file itself.
+- A text editor with colors for common formats, search and replace. Line ends, owner and rights of a file stay as they are,
   and it warns if someone else has changed the file meanwhile. For UTF-8 files up to 1 MB.
 - Where your rights on the server aren't enough you are asked for your `sudo` password, and only that step is done as root.
   The password isn't kept; the rights are given up after 15 minutes without use, or with a click on "root".
